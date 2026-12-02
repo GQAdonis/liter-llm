@@ -80,6 +80,7 @@ fn record_classify_hit(tier: &'static str) {
 
 /// Immutable context passed to every [`RouteClassifier::classify`] call.
 #[cfg_attr(alef, alef(skip))]
+#[non_exhaustive]
 pub struct ClassifyContext<'a> {
     /// The user-facing prompt text.
     pub prompt: &'a str,
@@ -89,6 +90,26 @@ pub struct ClassifyContext<'a> {
     pub metadata: &'a HashMap<String, String>,
     /// The set of model identifiers the router currently considers available.
     pub available_models: &'a [String],
+}
+
+impl<'a> ClassifyContext<'a> {
+    /// Build a context with no system prompt.
+    #[must_use]
+    pub fn new(prompt: &'a str, metadata: &'a HashMap<String, String>, available_models: &'a [String]) -> Self {
+        Self {
+            prompt,
+            system_prompt: None,
+            metadata,
+            available_models,
+        }
+    }
+
+    /// Include the request's system prompt.
+    #[must_use]
+    pub fn with_system_prompt(mut self, system_prompt: Option<&'a str>) -> Self {
+        self.system_prompt = system_prompt;
+        self
+    }
 }
 
 /// A single tier in the semantic routing cascade.
@@ -402,6 +423,7 @@ impl RouteClassifier for LlmClassifier {
                     Message::System(SystemMessage {
                         content: crate::types::UserContent::Text(self.system_prompt.clone()),
                         name: None,
+                        cache_control: None,
                     }),
                     Message::User(UserMessage {
                         content: crate::types::UserContent::Text(routing_prompt),
@@ -740,6 +762,9 @@ mod tests {
                                 function_call: None,
                                 reasoning_content: None,
                                 thinking_blocks: None,
+                                thought_signatures: None,
+                                server_tool_blocks: None,
+                                citations: None,
                             },
                             finish_reason: Some(FinishReason::Stop),
                             logprobs: None,
@@ -757,6 +782,7 @@ mod tests {
                     None => Err(LiterLlmError::ServerError {
                         message: "no response configured".into(),
                         status: 500,
+                        upstream: None,
                     }),
                 }
             })
@@ -792,6 +818,7 @@ mod tests {
                     None => Err(LiterLlmError::ServerError {
                         message: "no embed vec configured".into(),
                         status: 500,
+                        upstream: None,
                     }),
                 }
             })

@@ -10,7 +10,7 @@ pub(super) fn provider() -> BedrockProvider {
 }
 
 fn provider_in(region: &str) -> BedrockProvider {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` on callers prevents races.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` on callers prevents races.
     unsafe { std::env::remove_var("BEDROCK_BASE_URL") };
     // ~keep Explicit dummy credentials so `transform_request`'s per-request
     // `validate()` check (see #42) doesn't fail non-signing-focused tests
@@ -30,9 +30,9 @@ fn provider_in(region: &str) -> BedrockProvider {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn from_config_prefers_explicit_region_over_env() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::set_var("AWS_DEFAULT_REGION", "us-west-2") };
     unsafe { std::env::remove_var("BEDROCK_CROSS_REGION") };
     let p = BedrockProvider::from_config(Some("eu-central-1".to_owned()), None, None, None, None);
@@ -41,9 +41,9 @@ fn from_config_prefers_explicit_region_over_env() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn from_config_falls_back_to_env_region_when_unset() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::remove_var("AWS_DEFAULT_REGION") };
     unsafe { std::env::set_var("AWS_REGION", "ap-southeast-1") };
     let p = BedrockProvider::from_config(None, None, None, None, None);
@@ -52,9 +52,9 @@ fn from_config_falls_back_to_env_region_when_unset() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn from_config_falls_back_to_default_region() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::remove_var("AWS_DEFAULT_REGION") };
     unsafe { std::env::remove_var("AWS_REGION") };
     let p = BedrockProvider::from_config(None, None, None, None, None);
@@ -62,10 +62,10 @@ fn from_config_falls_back_to_default_region() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(feature = "bedrock")]
 fn with_credentials_overrides_env_for_signing() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::remove_var("AWS_ACCESS_KEY_ID") };
     unsafe { std::env::remove_var("AWS_SECRET_ACCESS_KEY") };
     unsafe { std::env::remove_var("AWS_SESSION_TOKEN") };
@@ -90,10 +90,10 @@ fn with_credentials_overrides_env_for_signing() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(feature = "bedrock")]
 fn sigv4_sign_fails_without_any_credentials() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::remove_var("AWS_ACCESS_KEY_ID") };
     unsafe { std::env::remove_var("AWS_SECRET_ACCESS_KEY") };
     let result = sigv4_sign(
@@ -112,7 +112,7 @@ fn sigv4_sign_fails_without_any_credentials() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(feature = "bedrock")]
 fn signing_headers_propagates_signing_failure_instead_of_returning_empty() {
     // ~keep Regression test for #42. `sigv4_sign_fails_without_any_credentials` proves the
@@ -136,7 +136,7 @@ fn signing_headers_propagates_signing_failure_instead_of_returning_empty() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(feature = "bedrock")]
 fn transform_request_fails_hard_without_credentials_rather_than_sending_unsigned() {
     // ~keep Regression test for #42: before the fix, `signing_headers` swallowed a
@@ -159,9 +159,9 @@ fn transform_request_fails_hard_without_credentials_rather_than_sending_unsigned
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn bearer_token_reads_env_when_no_explicit_credentials() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "ABSKtest") };
     let p = BedrockProvider::new("us-east-1");
     assert_eq!(p.bearer_token().as_deref(), Some("ABSKtest"));
@@ -169,7 +169,7 @@ fn bearer_token_reads_env_when_no_explicit_credentials() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn bearer_token_ignores_empty_env_value() {
     // ~keep An exported-but-blank variable is how a shell says "unset". Treating it as
     // a credential would send `Authorization: Bearer ` and mask real SigV4 credentials.
@@ -180,7 +180,7 @@ fn bearer_token_ignores_empty_env_value() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(feature = "bedrock")]
 fn bearer_token_yields_to_any_explicit_credential_field() {
     // ~keep Each field falls back to the environment on its own, so one explicit field
@@ -207,7 +207,7 @@ fn bearer_token_yields_to_any_explicit_credential_field() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(not(feature = "bedrock"))]
 fn bearer_token_wins_over_explicit_credentials_that_cannot_sign() {
     // ~keep Without the feature an explicit pair is ignored by `signing_headers`, so
@@ -234,7 +234,7 @@ fn bearer_token_wins_over_explicit_credentials_that_cannot_sign() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(not(feature = "bedrock"))]
 fn validate_rejects_explicit_credentials_it_cannot_sign() {
     // ~keep Without this, the request goes out with no Authorization header and the
@@ -255,7 +255,7 @@ fn validate_rejects_explicit_credentials_it_cannot_sign() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn bearer_token_survives_blank_credential_fields() {
     // ~keep A blank value is no credential anyone configured, so it must not suppress
     // the token.
@@ -270,7 +270,7 @@ fn bearer_token_survives_blank_credential_fields() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn signing_headers_uses_bearer_token_without_signing() {
     // ~keep Ungated on purpose: the bearer path must hold in both builds.
     unsafe { std::env::remove_var("AWS_ACCESS_KEY_ID") };
@@ -296,7 +296,7 @@ fn signing_headers_uses_bearer_token_without_signing() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn validate_accepts_bearer_token_without_access_keys() {
     // ~keep `validate()` re-runs from `transform_request` per request, so an
     // access-key-only check rejects a bearer request before any I/O.
@@ -309,10 +309,10 @@ fn validate_accepts_bearer_token_without_access_keys() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(feature = "bedrock")]
 fn signing_headers_prefers_explicit_credentials_over_bearer_token() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::remove_var("AWS_ACCESS_KEY_ID") };
     unsafe { std::env::remove_var("AWS_SECRET_ACCESS_KEY") };
     unsafe { std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "ABSKtest") };
@@ -337,10 +337,10 @@ fn signing_headers_prefers_explicit_credentials_over_bearer_token() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(feature = "bedrock")]
 fn validate_accepts_explicit_credentials_without_env() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::remove_var("AWS_ACCESS_KEY_ID") };
     let p = BedrockProvider::from_config(
         Some("us-east-1".to_owned()),
@@ -353,7 +353,7 @@ fn validate_accepts_explicit_credentials_without_env() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn with_cross_region_prefix_normalizes_trailing_dot() {
     unsafe { std::env::remove_var("BEDROCK_CROSS_REGION") };
     let p = BedrockProvider::new("us-east-1").with_cross_region_prefix(Some("us".to_owned()));
@@ -365,9 +365,9 @@ fn with_cross_region_prefix_normalizes_trailing_dot() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_chat_completions() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::remove_var("BEDROCK_CROSS_REGION") };
     let p = provider();
     let url = p.build_url("/chat/completions", "anthropic.claude-3-sonnet-20240229-v1:0");
@@ -378,9 +378,9 @@ fn build_url_chat_completions() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_embeddings() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::remove_var("BEDROCK_CROSS_REGION") };
     let p = provider();
     let url = p.build_url("/embeddings", "amazon.titan-embed-text-v1");
@@ -391,9 +391,9 @@ fn build_url_embeddings() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_other_path() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::remove_var("BEDROCK_CROSS_REGION") };
     let p = provider();
     let url = p.build_url("/files", "any-model");
@@ -401,7 +401,7 @@ fn build_url_other_path() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_list_models_uses_the_bedrock_control_plane_host() {
     let p = provider();
     assert_eq!(
@@ -411,7 +411,7 @@ fn build_url_list_models_uses_the_bedrock_control_plane_host() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_rerank_uses_the_bedrock_agent_runtime_host() {
     let p = provider();
     assert_eq!(
@@ -421,7 +421,7 @@ fn build_url_rerank_uses_the_bedrock_agent_runtime_host() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_rerank_and_list_models_follow_the_region_dns_suffix() {
     let china = BedrockProvider::new("cn-north-1");
     assert_eq!(
@@ -435,7 +435,7 @@ fn build_url_rerank_and_list_models_follow_the_region_dns_suffix() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn base_url_override_moves_rerank_and_list_models_with_the_rest() {
     let p = provider().with_base_url("http://127.0.0.1:9000/");
     assert_eq!(
@@ -447,9 +447,9 @@ fn base_url_override_moves_rerank_and_list_models_with_the_rest() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn base_url_from_the_environment_moves_rerank_and_list_models() {
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe { std::env::set_var("BEDROCK_BASE_URL", "http://127.0.0.1:9001") };
     let p = BedrockProvider::new("us-east-1");
     unsafe { std::env::remove_var("BEDROCK_BASE_URL") };
@@ -458,7 +458,7 @@ fn base_url_from_the_environment_moves_rerank_and_list_models() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_builds_the_bedrock_rerank_body() {
     let p = provider();
     let mut body = json!({
@@ -490,7 +490,7 @@ fn transform_request_builds_the_bedrock_rerank_body() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_leaves_out_the_result_count_without_top_n() {
     let p = provider();
     let mut body = json!({"model": "amazon.rerank-v1:0", "query": "q", "documents": ["a"]});
@@ -502,7 +502,7 @@ fn transform_request_leaves_out_the_result_count_without_top_n() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_rerank_response_maps_the_bedrock_reply() {
     let p = provider();
     let mut body = json!({
@@ -524,7 +524,7 @@ fn transform_rerank_response_maps_the_bedrock_reply() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_response_maps_foundation_models_to_a_model_list() {
     let p = provider();
     let mut body = json!({
@@ -541,7 +541,7 @@ fn transform_response_maps_foundation_models_to_a_model_list() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_eusc_region() {
     unsafe { std::env::remove_var("BEDROCK_CROSS_REGION") };
     unsafe { std::env::remove_var("BEDROCK_BASE_URL") };
@@ -554,7 +554,7 @@ fn build_url_eusc_region() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_china_region() {
     unsafe { std::env::remove_var("BEDROCK_CROSS_REGION") };
     unsafe { std::env::remove_var("BEDROCK_BASE_URL") };
@@ -567,7 +567,7 @@ fn build_url_china_region() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_base_url_override() {
     unsafe { std::env::set_var("BEDROCK_BASE_URL", "https://custom.endpoint.example.com") };
     unsafe { std::env::remove_var("BEDROCK_CROSS_REGION") };
@@ -581,7 +581,7 @@ fn build_url_base_url_override() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_base_url_trailing_slash_trimmed() {
     unsafe { std::env::set_var("BEDROCK_BASE_URL", "https://custom.endpoint.example.com/") };
     unsafe { std::env::remove_var("BEDROCK_CROSS_REGION") };
@@ -595,7 +595,7 @@ fn build_url_base_url_trailing_slash_trimmed() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn build_url_base_url_override_ignores_cross_region() {
     unsafe { std::env::set_var("BEDROCK_BASE_URL", "https://custom.endpoint.example.com") };
     unsafe { std::env::set_var("BEDROCK_CROSS_REGION", "eu") };
@@ -645,7 +645,7 @@ fn percent_encode_model_safe_chars() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_basic_chat() {
     let p = provider();
     let mut body = json!({
@@ -674,7 +674,7 @@ fn transform_request_basic_chat() {
 /// `crate::provider::validate_sampling_param_range(body, "temperature", "Bedrock", 0.0, 1.0)?;`
 /// in `bedrock::request::transform_converse_request` to make this test fail.
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_rejects_temperature_above_bedrock_maximum() {
     let p = provider();
     let mut body = json!({
@@ -703,7 +703,7 @@ fn transform_request_rejects_temperature_above_bedrock_maximum() {
 /// `crate::provider::validate_sampling_param_range(body, "top_p", "Bedrock", 0.0, 1.0)?;`
 /// in `bedrock::request::transform_converse_request` to make this test fail.
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_rejects_top_p_above_bedrock_maximum() {
     let p = provider();
     let mut body = json!({
@@ -726,7 +726,7 @@ fn transform_request_rejects_top_p_above_bedrock_maximum() {
 /// `max_completion_tokens` maps to `inferenceConfig.maxTokens` when `max_tokens` is absent.
 /// Previously untested even though the mapping itself predates this fix.
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_max_completion_tokens_maps_to_max_tokens() {
     let p = provider();
     let mut body = json!({
@@ -743,7 +743,7 @@ fn transform_request_max_completion_tokens_maps_to_max_tokens() {
 /// `service_tier` maps to Bedrock Converse's `serviceTier: {type}` for every value except
 /// `"auto"`, which has no Bedrock counterpart and is left unset (provider default).
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_service_tier_maps_to_bedrock_service_tier() {
     let p = provider();
     let mut body = json!({
@@ -758,7 +758,7 @@ fn transform_request_service_tier_maps_to_bedrock_service_tier() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_service_tier_auto_is_omitted() {
     let p = provider();
     let mut body = json!({
@@ -775,7 +775,7 @@ fn transform_request_service_tier_auto_is_omitted() {
 /// `metadata` maps to Bedrock Converse's `requestMetadata`, the same string-to-string
 /// tag-map shape used for CloudTrail/CloudWatch filtering.
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_metadata_maps_to_request_metadata() {
     let p = provider();
     let mut body = json!({
@@ -793,7 +793,7 @@ fn transform_request_metadata_maps_to_request_metadata() {
 /// `logprobs`/`top_logprobs`/`audio`/`web_search_options` have no Bedrock equivalent; the
 /// wholesale body rebuild already dropped them, this pins that they never leak onto the wire.
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_unmappable_openai_only_fields_dropped() {
     let p = provider();
     let mut body = json!({
@@ -822,7 +822,7 @@ fn transform_request_unmappable_openai_only_fields_dropped() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_with_tool_calls() {
     let p = provider();
     let mut body = json!({
@@ -865,12 +865,86 @@ fn transform_request_with_tool_calls() {
     assert_eq!(tool_result["status"], "success");
 }
 
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_parallel_tool_results_merge_into_one_user_message() {
+    let p = provider();
+    let mut body = json!({
+        "messages": [
+            {"role": "user", "content": "What is the weather in Berlin and Paris?"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_berlin",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{\"city\":\"Berlin\"}"}
+                    },
+                    {
+                        "id": "call_paris",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+                    }
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_berlin", "content": "Sunny, 22°C"},
+            {"role": "tool", "tool_call_id": "call_paris", "content": "Rainy, 15°C"}
+        ]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    let messages = body["messages"].as_array().expect("messages should be an array");
+    assert_eq!(messages.len(), 3);
+    let tool_result_msg = &messages[2];
+    assert_eq!(tool_result_msg["role"], "user");
+    let tool_results = tool_result_msg["content"]
+        .as_array()
+        .expect("merged user content should be an array");
+    assert_eq!(tool_results.len(), 2);
+    assert_eq!(tool_results[0]["toolResult"]["toolUseId"], "call_berlin");
+    assert_eq!(tool_results[1]["toolResult"]["toolUseId"], "call_paris");
+}
+
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_array_assistant_content_keeps_text_before_tool_use() {
+    let p = provider();
+    let mut body = json!({
+        "messages": [
+            {"role": "user", "content": "Check the weather"},
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Checking"}],
+                "tool_calls": [{
+                    "id": "call_check",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Berlin\"}"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_check", "content": "Sunny"}
+        ]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    let content = body["messages"][1]["content"]
+        .as_array()
+        .expect("assistant content should be an array");
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0], json!({"text": "Checking"}));
+    assert_eq!(content[1]["toolUse"]["toolUseId"], "call_check");
+}
+
 /// Regression test: before the shared `convert_content_to_bedrock_blocks` helper,
 /// a `Parts` tool result silently dropped to an empty string because the "tool"
 /// arm only read `content.as_str()`. This asserts the image part now reaches
 /// Bedrock as a native `image` content block instead of being lost.
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_request_tool_result_image_part_maps_to_bedrock_image_block() {
     let p = provider();
     let mut body = json!({
@@ -913,7 +987,122 @@ fn transform_request_tool_result_image_part_maps_to_bedrock_image_block() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
+fn transform_request_tool_result_document_part_maps_to_bedrock_document_block() {
+    let p = provider();
+    let mut body = json!({
+        "messages": [
+            {"role": "user", "content": "Read the report"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_doc",
+                    "type": "function",
+                    "function": {"name": "read_report", "arguments": "{}"}
+                }]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_doc",
+                "content": [
+                    {"type": "text", "text": "Quarterly report"},
+                    {"type": "document", "document": {
+                        "data": "JVBERi0xLjQ=",
+                        "media_type": "application/pdf"
+                    }}
+                ]
+            }
+        ]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    let result_content = body["messages"][2]["content"][0]["toolResult"]["content"]
+        .as_array()
+        .expect("toolResult content should be an array");
+    assert_eq!(
+        result_content,
+        &vec![
+            json!({"text": "Quarterly report"}),
+            json!({"document": {
+                "name": "doc",
+                "format": "pdf",
+                "source": {"bytes": "JVBERi0xLjQ="}
+            }})
+        ]
+    );
+}
+
+/// Revert line: map an https image back to a text block (or accept any part) in
+/// `convert_tool_result_content_to_bedrock_blocks` to let it through.
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_tool_result_remote_image_url_is_a_bad_request() {
+    let p = provider();
+    let mut body = json!({
+        "messages": [{
+            "role": "tool",
+            "tool_call_id": "call_shot",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/shot.png"}}]
+        }]
+    });
+
+    let err = p
+        .transform_request(&mut body)
+        .expect_err("Converse tool results need image bytes");
+    assert!(
+        matches!(err, crate::error::LiterLlmError::BadRequest { status: 400, .. }),
+        "got: {err:?}"
+    );
+    assert!(err.to_string().contains("data URL"), "got: {err}");
+}
+
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_tool_result_audio_part_is_a_bad_request() {
+    let p = provider();
+    let mut body = json!({
+        "messages": [{
+            "role": "tool",
+            "tool_call_id": "call_audio",
+            "content": [{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}]
+        }]
+    });
+
+    let err = p
+        .transform_request(&mut body)
+        .expect_err("Converse tool results have no audio block");
+    assert!(err.to_string().contains("Bedrock"), "got: {err}");
+    assert!(err.to_string().contains("input_audio"), "got: {err}");
+}
+
+/// Converse rejects an empty `content` array, so a result with no blocks gets one
+/// empty text block instead.
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_empty_tool_result_emits_one_text_block() {
+    let p = provider();
+    let mut body = json!({
+        "messages": [{
+            "role": "tool",
+            "tool_call_id": "call_empty",
+            "content": []
+        }]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(
+        body["messages"][0]["content"][0]["toolResult"]["content"],
+        json!([{"text": ""}])
+    );
+}
+
+#[test]
+#[serial(bedrock_env)]
 fn transform_request_tools_schema() {
     let p = provider();
     let mut body = json!({
@@ -942,7 +1131,303 @@ fn transform_request_tools_schema() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
+fn transform_request_system_cache_control_emits_cache_point() {
+    let p = provider();
+    let mut body = json!({
+        "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "messages": [
+            {
+                "role": "system",
+                "content": "Long static instructions",
+                "cache_control": {"type": "ephemeral"}
+            },
+            {"role": "user", "content": "hi"}
+        ]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(
+        body["system"],
+        json!([
+            {"text": "Long static instructions"},
+            {"cachePoint": {"type": "default"}}
+        ])
+    );
+}
+
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_system_cache_control_carries_the_one_hour_ttl() {
+    let p = provider();
+    let mut body = json!({
+        "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "messages": [
+            {
+                "role": "system",
+                "content": "Long static instructions",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            },
+            {"role": "user", "content": "hi"}
+        ]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(
+        body["system"][1],
+        json!({"cachePoint": {"type": "default", "ttl": "1h"}})
+    );
+}
+
+/// Amazon Nova supports only the five-minute default, and AWS documents that a `ttl`
+/// on such a model can be a `ValidationException`.
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_drops_the_ttl_for_a_model_without_one_hour_support() {
+    let p = provider();
+    let mut body = json!({
+        "model": "us.amazon.nova-pro-v1:0",
+        "messages": [
+            {
+                "role": "system",
+                "content": "Long static instructions",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            },
+            {"role": "user", "content": "hi"}
+        ]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(body["system"][1], json!({"cachePoint": {"type": "default"}}));
+}
+
+/// Opus 4.1 takes cache checkpoints but its model card lists only the five-minute TTL,
+/// so the checkpoint stays and the `ttl` is dropped.
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_keeps_the_opus_4_1_checkpoint_but_drops_its_ttl() {
+    let p = provider();
+    let mut body = json!({
+        "model": "us.anthropic.claude-opus-4-1-20250805-v1:0",
+        "messages": [
+            {
+                "role": "system",
+                "content": "Long static instructions",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            },
+            {"role": "user", "content": "hi"}
+        ]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(body["system"][1], json!({"cachePoint": {"type": "default"}}));
+}
+
+/// Sonnet 4 also documents five-minute caching only.
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_drops_the_ttl_for_sonnet_4() {
+    let p = provider();
+    let mut body = json!({
+        "model": "anthropic.claude-sonnet-4-20250514-v1:0",
+        "messages": [
+            {
+                "role": "system",
+                "content": "Long static instructions",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            },
+            {"role": "user", "content": "hi"}
+        ]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(body["system"][1], json!({"cachePoint": {"type": "default"}}));
+}
+
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_system_part_cache_control_emits_cache_point_after_that_part() {
+    let p = provider();
+    let mut body = json!({
+        "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "Cached prefix", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "Uncached suffix"}
+                ]
+            },
+            {"role": "user", "content": "hi"}
+        ]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(
+        body["system"],
+        json!([
+            {"text": "Cached prefix"},
+            {"cachePoint": {"type": "default"}},
+            {"text": "Uncached suffix"}
+        ])
+    );
+}
+
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_content_part_cache_control_emits_cache_point_after_the_part() {
+    let p = provider();
+    let mut body = json!({
+        "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Cached prefix", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "Question"}
+            ]
+        }]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(
+        body["messages"][0]["content"],
+        json!([
+            {"text": "Cached prefix"},
+            {"cachePoint": {"type": "default"}},
+            {"text": "Question"}
+        ])
+    );
+}
+
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_tool_cache_control_emits_cache_point_after_the_tool_spec() {
+    let p = provider();
+    let mut body = json!({
+        "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "search", "parameters": {"type": "object"}},
+            "cache_control": {"type": "ephemeral"}
+        }]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    let tools = body["toolConfig"]["tools"]
+        .as_array()
+        .expect("tools should be an array");
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["toolSpec"]["name"], "search");
+    assert_eq!(tools[1], json!({"cachePoint": {"type": "default"}}));
+}
+
+/// Amazon Nova accepts a `cachePoint` in `system` and `messages` only.
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_omits_tool_cache_point_for_a_model_that_does_not_take_one() {
+    let p = provider();
+    let mut body = json!({
+        "model": "amazon.nova-pro-v1:0",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "search", "parameters": {"type": "object"}},
+            "cache_control": {"type": "ephemeral"}
+        }]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    let tools = body["toolConfig"]["tools"]
+        .as_array()
+        .expect("tools should be an array");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["toolSpec"]["name"], "search");
+}
+
+/// A model with no documented explicit-cache support rejects `cachePoint`, so a marker
+/// must never reach the wire, whichever placement carried it.
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_omits_cache_points_for_a_model_that_rejects_them() {
+    let p = provider();
+    let mut body = json!({
+        "model": "anthropic.claude-3-haiku-20240307-v1:0",
+        "messages": [
+            {
+                "role": "system",
+                "content": "Long static instructions",
+                "cache_control": {"type": "ephemeral"}
+            },
+            {
+                "role": "user",
+                "content": "hi",
+                "cache_control": {"type": "ephemeral"}
+            }
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "search", "parameters": {"type": "object"}},
+            "cache_control": {"type": "ephemeral"}
+        }]
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    let wire = serde_json::to_string(&body).expect("the body should serialize");
+    assert!(!wire.contains("cachePoint"), "no cachePoint may reach the wire: {wire}");
+    assert!(!wire.contains("cache_control"), "no marker may reach the wire: {wire}");
+}
+
+/// The acceptance criteria require a request without cache markers to be unchanged;
+/// pin the whole transformed body for one such request.
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_without_cache_markers_is_byte_identical() {
+    let p = provider();
+    let mut body = json!({
+        "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hello!"}
+        ],
+        "max_tokens": 100
+    });
+
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(
+        body,
+        json!({
+            "messages": [{"role": "user", "content": [{"text": "Hello!"}]}],
+            "system": [{"text": "You are helpful."}],
+            "inferenceConfig": {"maxTokens": 100}
+        })
+    );
+}
+
+#[test]
+#[serial(bedrock_env)]
 fn transform_response_basic() {
     let p = provider();
     let mut body = json!({
@@ -973,7 +1458,56 @@ fn transform_response_basic() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
+fn transform_response_reports_cache_tokens() {
+    let p = provider();
+    let mut body = json!({
+        "stopReason": "end_turn",
+        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+        "usage": {
+            "inputTokens": 10,
+            "outputTokens": 5,
+            "cacheReadInputTokens": 20,
+            "cacheWriteInputTokens": 30
+        }
+    });
+
+    p.transform_response(&mut body)
+        .expect("transform_response should not fail");
+
+    // ~keep Converse's `inputTokens` excludes cached tokens, so the prompt count is
+    // ~keep uncached + cache-read + cache-write.
+    assert_eq!(body["usage"]["prompt_tokens"], 60);
+    assert_eq!(body["usage"]["completion_tokens"], 5);
+    assert_eq!(body["usage"]["total_tokens"], 65);
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 20);
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cache_creation_tokens"], 30);
+}
+
+#[test]
+#[serial(bedrock_env)]
+fn transform_response_sums_cache_details_when_the_aggregate_write_count_is_absent() {
+    let p = provider();
+    let mut body = json!({
+        "stopReason": "end_turn",
+        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+        "usage": {
+            "inputTokens": 3,
+            "outputTokens": 8,
+            "cacheDetails": [{"ttl": "5m", "inputTokens": 40}]
+        }
+    });
+
+    p.transform_response(&mut body)
+        .expect("transform_response should not fail");
+
+    assert_eq!(body["usage"]["prompt_tokens"], 43);
+    assert_eq!(body["usage"]["total_tokens"], 51);
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cache_creation_tokens"], 40);
+}
+
+#[test]
+#[serial(bedrock_env)]
 fn transform_response_tool_calls() {
     let p = provider();
     let mut body = json!({
@@ -1013,7 +1547,7 @@ fn transform_response_tool_calls() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn transform_response_finish_reason_mapping() {
     let p = provider();
 
@@ -1041,7 +1575,7 @@ fn transform_response_finish_reason_mapping() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(not(feature = "bedrock"))]
 fn should_reject_resolved_aws_credentials_without_signing_feature() {
     let provider = BedrockProvider::new("us-east-1").with_dynamic_credentials(true);
@@ -1112,7 +1646,7 @@ fn rerank_model_arn(region: &str, model: &str) -> crate::error::Result<String> {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn rerank_arn_carries_the_region_of_the_client() {
     assert_eq!(
         rerank_model_arn("eu-central-1", "amazon.rerank-v1:0").unwrap(),
@@ -1121,7 +1655,7 @@ fn rerank_arn_carries_the_region_of_the_client() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn rerank_arn_takes_the_partition_from_the_region() {
     for (region, partition) in [
         ("us-west-2", "aws"),
@@ -1137,7 +1671,7 @@ fn rerank_arn_takes_the_partition_from_the_region() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn rerank_model_that_is_an_arn_passes_unchanged() {
     for arn in [
         "arn:aws:bedrock:us-west-2::foundation-model/cohere.rerank-v3-5:0",
@@ -1148,7 +1682,7 @@ fn rerank_model_that_is_an_arn_passes_unchanged() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn rerank_refuses_an_inference_profile_id() {
     for model in [
         "us.amazon.rerank-v1:0",
@@ -1165,7 +1699,7 @@ fn rerank_refuses_an_inference_profile_id() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn rerank_refuses_an_empty_model() {
     for model in ["", "  "] {
         let err = rerank_model_arn("us-east-1", model).unwrap_err();
@@ -1177,7 +1711,7 @@ fn rerank_refuses_an_empty_model() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn rerank_refuses_a_document_that_is_not_text_with_a_400() {
     let mut body = json!({"model": "amazon.rerank-v1:0", "query": "q", "documents": [{"image": "x"}]});
     let err = provider().transform_request(&mut body).unwrap_err();
@@ -1188,7 +1722,7 @@ fn rerank_refuses_a_document_that_is_not_text_with_a_400() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn chat_request_with_a_query_and_documents_stays_a_chat_request() {
     let mut body = json!({
         "model": "amazon.nova-lite-v1:0",
@@ -1202,7 +1736,7 @@ fn chat_request_with_a_query_and_documents_stays_a_chat_request() {
 }
 
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 fn foundation_model_without_a_provider_name_is_owned_by_bedrock() {
     let mut body = json!({"modelSummaries": [{"modelId": "m1"}]});
     provider().transform_response(&mut body).unwrap();
@@ -1212,12 +1746,12 @@ fn foundation_model_without_a_provider_name_is_owned_by_bedrock() {
 /// Revert line: pass `use_environment: true` to `sigv4_sign` in `signing_headers`, and a
 /// provider without environment keys signs with `AWS_SESSION_TOKEN` from the environment.
 #[test]
-#[serial]
+#[serial(bedrock_env)]
 #[cfg(feature = "bedrock")]
 fn signing_without_environment_keys_reads_no_session_token() {
     const TOKEN: &str = "session-token-from-the-environment";
     let prior = std::env::var("AWS_SESSION_TOKEN").ok();
-    // ~keep SAFETY: env vars are process-global; `#[serial]` ensures no parallel mutation.
+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env)]` ensures no parallel mutation.
     unsafe {
         std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK");
         std::env::set_var("AWS_SESSION_TOKEN", TOKEN);
@@ -1242,4 +1776,31 @@ fn signing_without_environment_keys_reads_no_session_token() {
     }
     assert!(!without, "no environment keys: the session token stays unread");
     assert!(with, "environment keys: the session token signs");
+}
+
+/// Bedrock `toolSpec.inputSchema.json` takes a JSON Schema document, so the adapter leaves it
+/// alone: `$defs`, `$ref`, `const`, `oneOf`, the nullable type array and `format` reach the wire.
+#[test]
+#[serial(bedrock_env)]
+fn transform_request_keeps_json_schema_tool_parameters() {
+    let p = provider();
+    let schema = crate::provider::tool_schema::representative_schema();
+    let mut body = json!({
+        "model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "lookup", "strict": true, "parameters": schema}
+        }]
+    });
+
+    crate::provider::tool_schema::adapt_for_provider(&p, &mut body, "anthropic.claude-3-5-sonnet-20241022-v2:0")
+        .expect("Bedrock takes JSON Schema");
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(
+        body["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"],
+        schema
+    );
 }

@@ -76,6 +76,7 @@ pub type SingleflightResult = std::result::Result<CachedResponse, Arc<LiterLlmEr
 ///   the result by calling the `complete` closure.
 /// - A [`SingleflightHandle::Follower`] awaits the leader's result via the
 ///   broadcast receiver.
+#[non_exhaustive]
 pub enum SingleflightHandle {
     /// First caller for this key.  Caller is responsible for performing the
     /// upstream work and signalling completion via `complete`.
@@ -268,7 +269,7 @@ impl<C: SingleflightCoordinator, S: Clone> Clone for SingleflightService<C, S> {
 ///
 /// # Tenant isolation
 ///
-/// `LlmRequest::tenant_id` is folded into the hash alongside the request
+/// `LlmRequest::tenant_id()` is folded into the hash alongside the request
 /// body.  Without this, two virtual keys posting byte-identical bodies would
 /// collapse to a single upstream call: the second caller would become a
 /// `Follower`, so the Budget/Cost/guardrail layers downstream of this one
@@ -276,8 +277,8 @@ impl<C: SingleflightCoordinator, S: Clone> Clone for SingleflightService<C, S> {
 /// unenforced — a cross-tenant response leak.  This mirrors `strategy_key` in
 /// `cache.rs`, which reads `req.tenant_id()` for the same reason.
 ///
-/// `req.tenant_id` is `Option<TenantId>`, and both `Option` and `TenantId`
-/// derive `Hash`.  The derived `Hash` for an enum feeds the variant
+/// `req.tenant_id()` returns `Option<&TenantId>`, and both `Option` and
+/// `TenantId` derive `Hash`; `&T` hashes as `T`.  The derived `Hash` for an enum feeds the variant
 /// discriminant into the hasher before any contained data, so `None`,
 /// `Some(TenantId(String::new()))` and `Some(TenantId("none".into()))` are
 /// guaranteed to hash differently even though two of them share string
@@ -303,7 +304,7 @@ fn singleflight_key(req: &LlmRequest) -> Option<u64> {
         _ => return None,
     };
     let mut hasher = DefaultHasher::new();
-    req.tenant_id.hash(&mut hasher);
+    req.tenant_id().hash(&mut hasher);
     json.hash(&mut hasher);
     Some(hasher.finish())
 }
@@ -926,15 +927,14 @@ mod tests {
     /// Defect 1 regression: two callers posting byte-identical bodies but
     /// different `tenant_id` must NOT collapse into one upstream call. Before
     /// the fix, `singleflight_key` hashed only the inner `ChatCompletionRequest`
-    /// — `LlmRequest::tenant_id` is a sibling field that never reached the
-    /// hasher — so the second caller silently became a `Follower`: the
+    /// — the tenant id never reached the hasher — so the second caller silently became a `Follower`: the
     /// Budget/Cost/guardrail layers downstream of this one never ran for it,
     /// leaving its spend unrecorded and its budget cap unenforced, while it was
     /// stamped `CacheState::ExactHit` on what was actually a live upstream call
     /// for a different tenant.
     ///
     /// Revert line: reverting `singleflight_key` to hash only
-    /// `serde_json::to_string(r)` (dropping the `req.tenant_id.hash(&mut
+    /// `serde_json::to_string(r)` (dropping the `req.tenant_id().hash(&mut
     /// hasher);` line) makes this test fail, because both distinct-tenant
     /// requests would collapse to `calls == 1`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -980,7 +980,7 @@ mod tests {
     /// actual tenant identity), which would silently disable singleflight
     /// altogether rather than fixing the isolation bug.
     ///
-    /// Revert line: replacing `req.tenant_id.hash(&mut hasher);` with
+    /// Revert line: replacing `req.tenant_id().hash(&mut hasher);` with
     /// anything that varies per call (e.g. a freshly generated nonce, or the
     /// current time) makes this test fail, because `calls` would be 10, not 1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

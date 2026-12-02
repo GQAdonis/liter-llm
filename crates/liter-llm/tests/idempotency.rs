@@ -23,6 +23,7 @@ fn chat_req(model: &str) -> liter_llm::types::ChatCompletionRequest {
         messages: vec![Message::System(SystemMessage {
             content: "test".into(),
             name: None,
+            cache_control: None,
         })],
         ..Default::default()
     }
@@ -46,6 +47,9 @@ fn make_chat_response(model: &str) -> LlmResponse {
                 function_call: None,
                 reasoning_content: None,
                 thinking_blocks: None,
+                thought_signatures: None,
+                server_tool_blocks: None,
+                citations: None,
             },
             finish_reason: Some(FinishReason::Stop),
             logprobs: None,
@@ -88,6 +92,7 @@ fn failing_inner(
             Err(LiterLlmError::RateLimited {
                 message: "rate limited".into(),
                 retry_after: None,
+                upstream: None,
             })
         }
     })

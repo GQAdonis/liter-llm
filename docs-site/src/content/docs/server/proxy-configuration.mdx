@@ -46,6 +46,7 @@ HTTP listener settings.
 | `host`                 | string       | `"0.0.0.0"`         | Bind address.                                                                            |
 | `port`                 | u16          | `4000`              | Bind port.                                                                               |
 | `request_timeout_secs` | u64          | `600`               | Upper bound on request duration before the proxy returns 504.                            |
+| `drain_delay_secs`     | u64          | `0`                 | How long the listener keeps accepting after a shutdown signal while readiness reports 503. Only applies with a shutdown handle; `0` closes it immediately. |
 | `body_limit_bytes`     | usize        | `10485760` (10 MiB) | Maximum request body size. Requests larger than this return 413.                         |
 | `cors_origins`         | `list<string>` | `[]`                | Allowed CORS origins. Empty disables CORS. Set explicit origins for browser clients. |
 
@@ -172,11 +173,13 @@ Global request-per-minute and token-per-minute caps applied on top of per-key li
 
 ## `[budget]`
 
-Aggregate spend enforcement. When `enforcement = "hard"`, requests that would cross the limit are rejected with 402. Under `"soft"`, they are logged and passed through.
+Aggregate spend enforcement. When `enforcement = "hard"`, requests are rejected with 402 once recorded spend has exhausted the limit, so the request that first crosses the limit is still admitted. Under `"soft"`, they are logged and passed through. `global_limit` is one cap for the whole proxy: every configured model shares the same accumulated spend.
+
+Limits are read at startup. A hot config reload applies `[[keys]]` changes only, so changing `[budget]` requires restarting the proxy.
 
 | Field          | Type                 | Default  | Description                                     |
 | -------------- | -------------------- | -------- | ----------------------------------------------- |
-| `global_limit` | f64?                 | none     | Total lifetime spend cap in USD.                |
+| `global_limit` | f64?                 | none     | Total spend cap in USD, across all models.      |
 | `model_limits` | `map<string, f64>`     | `{}`     | Per-model spend caps keyed by `provider/model`. |
 | `enforcement`  | `"hard"` or `"soft"` | `"hard"` | Whether to reject or log over-budget requests.  |
 

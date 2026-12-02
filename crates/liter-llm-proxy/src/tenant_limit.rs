@@ -23,12 +23,19 @@
 //!
 //! - Lookup is by `tenant_id`, and both this module's maps and `KeyContext`
 //!   derive that value through the single `auth::key_store::resolved_tenant_id`
-//!   function. They must never derive it independently: the lookup FAILS OPEN
-//!   on a miss, so any disagreement between the two silently disables rpm/tpm
-//!   and budget enforcement rather than raising an error. A custom
-//!   `KeyResolver` (`ProxyServer::with_key_resolver`) that maps to unrelated
-//!   tenant IDs will not have its keys found here, and enforcement silently
-//!   no-ops for that resolver.
+//!   function. They must never derive it independently: the configured-key
+//!   lookup FAILS OPEN on a miss, so any disagreement between the two silently
+//!   disables rpm/tpm and budget enforcement rather than raising an error. Keys
+//!   from a custom `KeyResolver` (`ProxyServer::with_key_resolver`) the config
+//!   does not list are enforced from the `RequestLimits` that resolver attaches
+//!   to the request (see #531); a resolved key that supplies no limits stays
+//!   unlimited.
+//! - Realtime WebSocket session establishment calls
+//!   `ServicePool::check_realtime_session_start_for_key`, which passes the
+//!   authenticated key's resolved rpm/tpm to the same store and its
+//!   `monthly_budget`/key id to the same ledger unary traffic uses, so a
+//!   resolver-backed key is gated there too. The gate cannot meter the live
+//!   session's own usage: there is no per-message `LlmRequest`.
 //! - Requests that never call `LlmRequest::with_tenant_id` carry
 //!   `tenant_id: None` and are not rate/budget-limited by this layer. Every
 //!   model-routed MCP tool call in `mcp/tools.rs` now goes through
@@ -55,10 +62,14 @@ use liter_llm::client::BoxFuture;
 use liter_llm::error::{LiterLlmError, Result as LlmResult};
 use liter_llm::tenant::TenantId;
 use liter_llm::tower::types::{LlmRequest, LlmResponse};
-use liter_llm::tower::{
-    BudgetLedger, BudgetSnapshot, BudgetVerdict, CostCheckContext, CostRecordContext, DimensionLimits,
-    InMemoryBudgetLedger,
-};
+use liter_llm::tower::{RateLimitStore, current_cache_is_hit, observe_stream_usage};
+use liter_llm::types::Usage;
+
+mod budget;
+mod store;
+
+pub(crate) use budget::CALENDAR_MONTH_APPROXIMATION;
+pub use budget::PerKeyBudgetLedger;
 
 use crate::auth::MASTER_TENANT_ID;
 use crate::auth::key_store::resolved_tenant_id;
@@ -89,7 +100,7 @@ pub fn build_key_limits(keys: &[VirtualKeyConfig]) -> HashMap<TenantId, KeyLimit
 /// keys, in the `String`-keyed shape `DimensionLimits::per_tenant` expects.
 ///
 /// ~keep Same resolution as `build_key_limits`, for the same fail-open reason.
-fn build_budget_limits(keys: &[VirtualKeyConfig]) -> HashMap<String, f64> {
+pub(super) fn build_budget_limits(keys: &[VirtualKeyConfig]) -> HashMap<String, f64> {
     keys.iter()
         .filter_map(|k| {
             k.budget_limit
@@ -128,6 +139,25 @@ impl TenantWindow {
     }
 }
 
+/// The limits a request carries from its key resolver, when present.
+///
+/// A configured `[[keys]]` entry takes precedence (see
+/// [`check_and_reserve_rpm_tpm`] and the store-backed service): an injected
+/// resolver cannot widen or bypass an operator-configured cap for the same
+/// tenant. Keys the config does not know — the ones an injected
+/// [`liter_llm::tenant::KeyResolver`] authenticates — are enforced from these.
+///
+/// Returns `None` when the request carries no rpm/tpm, leaving the caller
+/// unlimited and keeping it out of the shared counters entirely.
+fn request_limits_of(req: &LlmRequest) -> Option<KeyLimits> {
+    let limits = req.context().and_then(|context| context.limits)?;
+    let limits = KeyLimits {
+        rpm: limits.rpm,
+        tpm: limits.tpm,
+    };
+    (limits.rpm.is_some() || limits.tpm.is_some()).then_some(limits)
+}
+
 /// Tower [`Layer`] enforcing per-virtual-key rpm/tpm limits.
 ///
 /// Construct once per `ServicePool` and reuse `.layer(..)` for every model's
@@ -140,6 +170,8 @@ pub struct KeyLimitLayer {
     limits: Arc<ArcSwap<HashMap<TenantId, KeyLimits>>>,
     window: Duration,
     state: Arc<DashMap<TenantId, TenantWindow>>,
+    store: Option<Arc<dyn RateLimitStore>>,
+    charge_cache_hits: bool,
 }
 
 impl KeyLimitLayer {
@@ -151,7 +183,68 @@ impl KeyLimitLayer {
             limits: Arc::new(ArcSwap::from_pointee(limits)),
             window: Duration::from_secs(60),
             state: Arc::new(DashMap::new()),
+            store: None,
+            charge_cache_hits: false,
         }
+    }
+
+    /// Count requests and tokens in `store` instead of this layer's in-process
+    /// `DashMap`.
+    ///
+    /// Pass the same `Arc` to several replicas — or to a store an external
+    /// service backs — so a virtual key's rpm/tpm cap is enforced once for the
+    /// deployment instead of once per replica. Limits are still resolved from
+    /// the live (hot-reloadable) map and handed to the store on every
+    /// `acquire`, so [`KeyLimitLayer::update_limits`] keeps working.
+    ///
+    /// The unary path and [`KeyLimitLayer::check_and_reserve_shared`] consult
+    /// the store; the synchronous [`KeyLimitLayer::check_and_reserve`] helper
+    /// always uses the in-process window.
+    #[must_use]
+    pub(crate) fn with_store(mut self, store: Arc<dyn RateLimitStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Layer a service whose rpm/tpm checks go through the configured store.
+    ///
+    /// Call this instead of the [`Layer`] impl when
+    /// [`KeyLimitLayer::with_store`] was used: the resulting service does not
+    /// carry the in-process window and therefore requires a `Clone` inner
+    /// service to await the store's admission before dispatch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no store was configured. Callers must check
+    /// [`KeyLimitLayer::has_store`] first, as `ServicePool` does.
+    #[must_use]
+    pub(crate) fn layer_store_backed<S>(&self, inner: S) -> store::StoreKeyLimitService<S> {
+        store::StoreKeyLimitService::new(
+            inner,
+            Arc::clone(&self.limits),
+            self.window,
+            Arc::clone(
+                self.store
+                    .as_ref()
+                    .expect("layer_store_backed requires a store; call has_store first"),
+            ),
+            self.charge_cache_hits,
+        )
+    }
+
+    /// Whether a [`RateLimitStore`] backs this layer.
+    #[must_use]
+    pub(crate) fn has_store(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Count a cache hit's stored tokens against the key's tpm window.
+    /// Defaults to `false`: a hit consumes no provider tokens, so it records
+    /// none. Set to `true` to restore the pre-cache-aware accounting.
+    #[must_use]
+    pub fn with_charge_cache_hits(mut self, charge: bool) -> Self {
+        self.charge_cache_hits = charge;
+        self
     }
 
     /// Replace the live rpm/tpm limits map, taking effect for every request
@@ -165,6 +258,11 @@ impl KeyLimitLayer {
     }
 }
 
+/// Layer for the default in-process window.
+///
+/// A layer configured with `KeyLimitLayer::with_store` must be layered with
+/// `KeyLimitLayer::layer_store_backed` instead; this impl never consults a
+/// store.
 impl<S> Layer<S> for KeyLimitLayer {
     type Service = KeyLimitService<S>;
 
@@ -174,6 +272,7 @@ impl<S> Layer<S> for KeyLimitLayer {
             limits: Arc::clone(&self.limits),
             window: self.window,
             state: Arc::clone(&self.state),
+            charge_cache_hits: self.charge_cache_hits,
         }
     }
 }
@@ -188,11 +287,12 @@ fn check_and_reserve_rpm_tpm(
     window: Duration,
     state: &DashMap<TenantId, TenantWindow>,
     tenant_id: &TenantId,
+    request_limits: Option<KeyLimits>,
 ) -> LlmResult<()> {
     if tenant_id.as_ref() == MASTER_TENANT_ID {
         return Ok(());
     }
-    let Some(limits) = limits.load().get(tenant_id).copied() else {
+    let Some(limits) = limits.load().get(tenant_id).copied().or(request_limits) else {
         return Ok(());
     };
 
@@ -208,6 +308,7 @@ fn check_and_reserve_rpm_tpm(
                 window.as_secs_f64()
             ),
             retry_after: Some(window),
+            upstream: None,
         });
     }
 
@@ -220,6 +321,7 @@ fn check_and_reserve_rpm_tpm(
                 window.as_secs_f64()
             ),
             retry_after: Some(window),
+            upstream: None,
         });
     }
 
@@ -244,16 +346,71 @@ impl KeyLimitLayer {
     /// Returns [`LiterLlmError::RateLimited`] once the tenant's rpm or tpm
     /// window is exhausted.
     pub fn check_and_reserve(&self, tenant_id: &TenantId) -> LlmResult<()> {
-        check_and_reserve_rpm_tpm(&self.limits, self.window, &self.state, tenant_id)
+        self.check_and_reserve_with_limits(tenant_id, None)
+    }
+
+    /// Check and reserve one request, using `request_limits` for a key the
+    /// configured map does not list (the realtime gate passes a resolver's).
+    ///
+    /// # Errors
+    /// Returns [`LiterLlmError::RateLimited`] once the tenant's rpm or tpm
+    /// window is exhausted.
+    pub fn check_and_reserve_with_limits(
+        &self,
+        tenant_id: &TenantId,
+        request_limits: Option<KeyLimits>,
+    ) -> LlmResult<()> {
+        check_and_reserve_rpm_tpm(&self.limits, self.window, &self.state, tenant_id, request_limits)
+    }
+
+    /// Check and reserve one request against `tenant_id`'s window, consulting
+    /// the configured [`RateLimitStore`] when one is set.
+    ///
+    /// This is the store-aware counterpart of
+    /// [`KeyLimitLayer::check_and_reserve`], used by
+    /// `ServicePool::check_realtime_session_start`. Unlike the synchronous
+    /// helper it shares counters with store-backed unary traffic, so a session
+    /// establishment consumes the same cross-replica rpm window a request does.
+    ///
+    /// # Errors
+    /// Returns [`LiterLlmError::RateLimited`] once the tenant's window is
+    /// exhausted, or [`LiterLlmError::InternalError`] when the store fails —
+    /// admission is fail-closed.
+    pub async fn check_and_reserve_shared(&self, tenant_id: &TenantId) -> LlmResult<()> {
+        self.check_and_reserve_shared_with_limits(tenant_id, None).await
+    }
+
+    /// Store-aware admission for a key whose limits came from its resolver.
+    ///
+    /// A configured map entry still wins; without a store this falls back to
+    /// the in-process window. Admission is fail-closed on a store error.
+    pub async fn check_and_reserve_shared_with_limits(
+        &self,
+        tenant_id: &TenantId,
+        request_limits: Option<KeyLimits>,
+    ) -> LlmResult<()> {
+        let Some(store) = &self.store else {
+            return self.check_and_reserve_with_limits(tenant_id, request_limits);
+        };
+        if tenant_id.as_ref() == MASTER_TENANT_ID {
+            return Ok(());
+        }
+        let Some(limits) = self.limits.load().get(tenant_id).copied().or(request_limits) else {
+            return Ok(());
+        };
+
+        store::acquire_key_window(store, tenant_id, limits, self.window).await
     }
 }
 
-/// Tower [`Service`] produced by [`KeyLimitLayer`].
+/// Tower [`Service`] produced by [`KeyLimitLayer`] for the default in-process
+/// window.
 pub struct KeyLimitService<S> {
     inner: S,
     limits: Arc<ArcSwap<HashMap<TenantId, KeyLimits>>>,
     window: Duration,
     state: Arc<DashMap<TenantId, TenantWindow>>,
+    charge_cache_hits: bool,
 }
 
 impl<S: Clone> Clone for KeyLimitService<S> {
@@ -263,6 +420,7 @@ impl<S: Clone> Clone for KeyLimitService<S> {
             limits: Arc::clone(&self.limits),
             window: self.window,
             state: Arc::clone(&self.state),
+            charge_cache_hits: self.charge_cache_hits,
         }
     }
 }
@@ -288,117 +446,84 @@ where
         let Some(tenant_id) = req.tenant_id().cloned() else {
             return Box::pin(self.inner.call(req));
         };
+        // Loaded before `req` is consumed by the inner service.
+        let request_limits = request_limits_of(&req);
 
-        if let Err(e) = check_and_reserve_rpm_tpm(&self.limits, self.window, &self.state, &tenant_id) {
+        if let Err(e) = check_and_reserve_rpm_tpm(&self.limits, self.window, &self.state, &tenant_id, request_limits) {
             return Box::pin(async move { Err(e) });
         }
 
         let window = self.window;
         let state = Arc::clone(&self.state);
+        let charge_cache_hits = self.charge_cache_hits;
 
         let fut = self.inner.call(req);
 
         Box::pin(async move {
             let resp = fut.await?;
+            // ~keep A hit carries the usage stored with the cache entry, which no provider
+            // ~keep call billed; recording it again would drain the key's tpm window per hit.
+            let cache_hit = !charge_cache_hits && current_cache_is_hit();
 
-            if let Some(usage) = resp.usage() {
-                let total_tokens = usage.prompt_tokens + usage.completion_tokens;
-                if let Some(mut entry) = state.get_mut(&tenant_id) {
-                    entry.maybe_reset(window);
-                    entry.token_count += total_tokens;
+            match resp {
+                // ~keep `LlmResponse::usage()` is always `None` for `ChatStream`; the
+                // ~keep provider reports tokens on the stream's final usage chunk, so
+                // ~keep record them once the stream ends instead of skipping every
+                // ~keep streamed request's token count.
+                LlmResponse::ChatStream(stream) => {
+                    let state_for_completion = Arc::clone(&state);
+                    let tenant_for_completion = tenant_id.clone();
+                    let wrapped = observe_stream_usage(stream, move |usage| {
+                        record_tokens(&state_for_completion, window, &tenant_for_completion, usage.as_ref());
+                    });
+                    Ok(LlmResponse::ChatStream(wrapped))
+                }
+                other => {
+                    if !cache_hit {
+                        record_tokens(&state, window, &tenant_id, other.usage());
+                    }
+                    Ok(other)
                 }
             }
-
-            Ok(resp)
         })
     }
 }
 
-/// Calendar-month sliding-window budget in USD, per virtual key.
+/// Add `usage`'s token count to `tenant_id`'s rpm/tpm window, resetting the
+/// window first if it has elapsed. No-op when `usage` is `None`.
 ///
-/// `VirtualKeyConfig::budget_limit` used to feed a process-lifetime counter
-/// in [`KeyLimitService`] that never rolled over and never reset. This ledger
-/// implements `liter_llm::tower::BudgetLedger` by delegating every call to a
-/// real `liter_llm::tower::InMemoryBudgetLedger`, keyed on the `per_tenant`
-/// dimension with a 30-day window — a calendar-month approximation, matching
-/// the convention `InMemoryBudgetLedger::from_config` already documents for
-/// the core crate's own legacy `BudgetConfig` path.
-///
-/// Pair with `liter_llm::tower::BudgetLedgerLayer` in the Tower stack; see
-/// `service_pool::build_service_stack`.
-pub struct PerKeyBudgetLedger {
-    inner: InMemoryBudgetLedger,
-}
-
-/// Calendar-month approximation used for the default per-key budget window.
-const CALENDAR_MONTH_APPROXIMATION: Duration = Duration::from_secs(30 * 24 * 3600);
-
-impl PerKeyBudgetLedger {
-    /// Build a ledger from the configured virtual keys, using the default
-    /// 30-day (calendar-month approximation) window.
-    #[must_use]
-    pub fn new(keys: &[VirtualKeyConfig]) -> Self {
-        Self::new_with_window(keys, CALENDAR_MONTH_APPROXIMATION)
-    }
-
-    /// Build a ledger with an explicit window. Exposed at `pub(crate)` so
-    /// tests can prove rollover behaviour without waiting 30 real days.
-    #[must_use]
-    pub(crate) fn new_with_window(keys: &[VirtualKeyConfig], window: Duration) -> Self {
-        Self {
-            inner: Self::build_ledger(keys, window),
-        }
-    }
-
-    fn build_ledger(keys: &[VirtualKeyConfig], window: Duration) -> InMemoryBudgetLedger {
-        let limits = DimensionLimits {
-            per_tenant: build_budget_limits(keys),
-            ..Default::default()
-        };
-        InMemoryBudgetLedger::new(limits, window)
-    }
-
-    /// Replace the live per-key budget limits, taking effect for every
-    /// request handled after this call returns — no `ServicePool` rebuild
-    /// needed.
-    ///
-    /// Delegates to `InMemoryBudgetLedger::update_limits`, which swaps only
-    /// the configured caps and leaves accumulated month-to-date spend
-    /// untouched — a config reload no longer resets a tenant's budget.
-    pub fn update_limits(&self, keys: &[VirtualKeyConfig]) {
-        let limits = DimensionLimits {
-            per_tenant: build_budget_limits(keys),
-            ..Default::default()
-        };
-        self.inner.update_limits(limits);
-    }
-}
-
-impl BudgetLedger for PerKeyBudgetLedger {
-    fn record<'a>(
-        &'a self,
-        ctx: &'a CostRecordContext<'a>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        self.inner.record(ctx)
-    }
-
-    fn check<'a>(
-        &'a self,
-        ctx: &'a CostCheckContext<'a>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BudgetVerdict> + Send + 'a>> {
-        self.inner.check(ctx)
-    }
-
-    fn snapshot(&self) -> BudgetSnapshot {
-        self.inner.snapshot()
+/// Shared by the non-streaming response path (usage known immediately) and the
+/// `ChatStream` completion callback (usage only known once the stream has
+/// ended). A stream that ends or is dropped without a usage chunk reports
+/// `None`, so it records nothing.
+fn record_tokens(
+    state: &DashMap<TenantId, TenantWindow>,
+    window: Duration,
+    tenant_id: &TenantId,
+    usage: Option<&Usage>,
+) {
+    let Some(usage) = usage else { return };
+    let total_tokens = usage.prompt_tokens + usage.completion_tokens;
+    if let Some(mut entry) = state.get_mut(tenant_id) {
+        entry.maybe_reset(window);
+        entry.token_count += total_tokens;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use liter_llm::tower::{
+        BudgetLedger, BudgetVerdict, CacheBackend, CacheConfig, CacheLayer, CacheStateLayer, CostCheckContext,
+        CostRecordContext,
+    };
     use liter_llm::types::ChatCompletionRequest;
+    use liter_llm::types::chat::{ChatCompletionResponse, Choice, FinishReason};
+    use liter_llm::types::{AssistantMessage, Usage};
 
     use super::*;
+
+    mod resolved;
+    mod streaming;
 
     /// Sentinel inner service. Its `call` always errors distinctly from
     /// [`LiterLlmError::RateLimited`]/[`LiterLlmError::BudgetExceeded`], so
@@ -671,29 +796,101 @@ mod tests {
         );
     }
 
-    fn record_cost(model: &'static str, tenant: &'static str, cost_usd: f64) -> CostRecordContext<'static> {
-        CostRecordContext {
-            model,
-            provider: "openai",
-            tenant_id: Some(tenant),
-            user_id: None,
-            api_key_id: None,
-            cost_usd,
-            tokens_in: 100,
-            tokens_out: 50,
-            timestamp: std::time::SystemTime::now(),
+    /// A cache hit must not add the cached response's tokens to the key's tpm
+    /// window: the provider was called once, so only that miss's usage counts.
+    #[tokio::test]
+    async fn cache_hits_do_not_add_tokens_to_the_key_tpm_window() {
+        let key = "vk-a";
+        let limits = limits_map(&[(
+            key,
+            KeyLimits {
+                rpm: None,
+                tpm: Some(60),
+            },
+        )]);
+        let layer = KeyLimitLayer::new(limits);
+        let cache = CacheLayer::new(CacheConfig {
+            max_entries: 10,
+            ttl: Duration::from_secs(60),
+            backend: CacheBackend::default(),
+        });
+        let mut svc = CacheStateLayer.layer(layer.layer(cache.layer(ChatWithUsage)));
+
+        svc.call(chat_request("gpt-4o").with_tenant_id(key))
+            .await
+            .expect("first request should succeed");
+        svc.call(chat_request("gpt-4o").with_tenant_id(key))
+            .await
+            .expect("cached request should succeed");
+        // ~keep The miss recorded 40 of the 60 allowed tokens. On the old accounting
+        // ~keep the hit pushed the window to 80 and this request was rejected.
+        svc.call(chat_request("gpt-4o").with_tenant_id(key))
+            .await
+            .expect("a cache hit must not consume the key's tpm window");
+
+        let window = layer
+            .state
+            .get(&TenantId::from(key))
+            .expect("the key must have a window after its first request");
+        assert_eq!(
+            window.token_count, 40,
+            "only the provider miss may be counted; got {} tokens",
+            window.token_count,
+        );
+    }
+
+    /// A successful chat response carrying 40 tokens for the tpm-window test.
+    #[derive(Clone)]
+    struct ChatWithUsage;
+
+    impl Service<LlmRequest> for ChatWithUsage {
+        type Response = LlmResponse;
+        type Error = LiterLlmError;
+        type Future = BoxFuture<'static, LlmResult<LlmResponse>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<LlmResult<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: LlmRequest) -> Self::Future {
+            let model = req.model().unwrap_or("gpt-4o").to_owned();
+            Box::pin(async move {
+                Ok(LlmResponse::Chat(ChatCompletionResponse {
+                    id: "test".into(),
+                    object: "chat.completion".into(),
+                    created: 0,
+                    model,
+                    choices: vec![Choice {
+                        index: 0,
+                        message: AssistantMessage {
+                            content: Some("hi".into()),
+                            ..Default::default()
+                        },
+                        finish_reason: Some(FinishReason::Stop),
+                        logprobs: None,
+                    }],
+                    usage: Some(Usage {
+                        prompt_tokens: 30,
+                        completion_tokens: 10,
+                        total_tokens: 40,
+                        prompt_tokens_details: None,
+                        completion_tokens_details: None,
+                    }),
+                    system_fingerprint: None,
+                    service_tier: None,
+                }))
+            })
         }
     }
 
+    fn record_cost(model: &'static str, tenant: &'static str, cost_usd: f64) -> CostRecordContext<'static> {
+        CostRecordContext::new(model, "openai", std::time::SystemTime::now())
+            .with_identities(Some(tenant), None, None)
+            .with_usage(cost_usd, 100, 50)
+    }
+
     fn check_ctx(tenant: &'static str, timestamp: std::time::SystemTime) -> CostCheckContext<'static> {
-        CostCheckContext {
-            model: "gpt-4o",
-            provider: "openai",
-            tenant_id: Some(tenant),
-            user_id: None,
-            api_key_id: None,
-            timestamp,
-        }
+        CostCheckContext::new("gpt-4o", "openai", timestamp).with_identities(Some(tenant), None, None)
     }
 
     #[tokio::test]

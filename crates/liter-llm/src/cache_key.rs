@@ -15,45 +15,26 @@
 //!
 //! # Hash stability
 //!
-//! All built-in strategies use [`ahash::RandomState`] with four fixed
-//! compile-time seeds.  Identical inputs produce identical `u64` keys
-//! **across processes and Rust versions** — the hash is stable as long as
-//! the seed constants are not changed.  This makes it safe to persist or
-//! distribute cache keys.
+//! All built-in strategies hash the canonical body with SHA-256.  Identical
+//! inputs produce identical keys across processes, platforms, dependency
+//! releases and compiler configurations, so persisted cache entries survive an
+//! upgrade of the hashing dependency.
 //!
-//! The canonical body string is also returned alongside the key so that
-//! callers can guard against the (astronomically rare) 64-bit hash collision
-//! by comparing the body on lookup.
+//! The `u64` key is the first eight bytes of the SHA-256 digest (big-endian);
+//! the canonical body string is also returned alongside it so that callers can
+//! guard against a 64-bit truncation collision by comparing the body on lookup.
 
-use std::hash::{BuildHasher, Hash, Hasher};
+use sha2::{Digest, Sha256};
 
-use ahash::RandomState;
-
-/// Fixed seeds for the ahash [`RandomState`] used by all built-in cache key
-/// strategies.
-///
-/// These constants MUST NOT be changed after cache entries have been persisted,
-/// as changing them would invalidate all existing cache keys.
-const CACHE_KEY_SEED_0: u64 = 0x6c69_7465_725f_6c6c;
-const CACHE_KEY_SEED_1: u64 = 0x6d5f_6361_6368_655f;
-const CACHE_KEY_SEED_2: u64 = 0x6b65_795f_7374_7261;
-const CACHE_KEY_SEED_3: u64 = 0x7465_6779_5f76_3100;
-
-/// The process-global deterministic random state.  Constructed once from
-/// compile-time-fixed seeds so the same input always yields the same hash,
-/// regardless of process restart or Rust version.
-fn cache_random_state() -> &'static RandomState {
-    use std::sync::OnceLock;
-    static STATE: OnceLock<RandomState> = OnceLock::new();
-    STATE.get_or_init(|| {
-        RandomState::generate_with(CACHE_KEY_SEED_0, CACHE_KEY_SEED_1, CACHE_KEY_SEED_2, CACHE_KEY_SEED_3)
-    })
-}
-
-/// Construct a deterministic hasher using the fixed-seed [`RandomState`].
+/// Hash a canonical body with SHA-256, returning the first eight digest bytes
+/// (big-endian) as the `u64` key and the unmodified body as the collision
+/// guard that callers compare on lookup.
 #[inline]
-fn seeded_hasher() -> impl Hasher {
-    cache_random_state().build_hasher()
+fn key_and_body(body: String) -> (u64, String) {
+    let digest = Sha256::digest(body.as_bytes());
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    (u64::from_be_bytes(head), body)
 }
 
 /// Input to a [`CacheKeyStrategy`].
@@ -61,6 +42,7 @@ fn seeded_hasher() -> impl Hasher {
 /// Constructed by [`CacheService`][crate::tower::cache::CacheService] from the
 /// incoming [`LlmRequest`][crate::tower::types::LlmRequest] before the strategy
 /// is consulted.
+#[non_exhaustive]
 pub struct CacheKeyInput<'a> {
     /// Model identifier, e.g. `"openai/gpt-4o"`.
     pub model: &'a str,
@@ -73,6 +55,37 @@ pub struct CacheKeyInput<'a> {
     /// Optional system prompt that has been resolved (expanded, loaded from a
     /// file, etc.) before the request reaches the cache layer.
     pub system_prompt: Option<&'a str>,
+}
+
+impl<'a> CacheKeyInput<'a> {
+    /// Build an input with no tenant and no system prompt.
+    ///
+    /// Set the remaining fields through [`Self::with_tenant_id`] and
+    /// [`Self::with_system_prompt`].
+    #[must_use]
+    pub fn new(model: &'a str, messages_json: &'a str, params_json: &'a str) -> Self {
+        Self {
+            model,
+            messages_json,
+            params_json,
+            tenant_id: None,
+            system_prompt: None,
+        }
+    }
+
+    /// Scope the key to a tenant.
+    #[must_use]
+    pub fn with_tenant_id(mut self, tenant_id: Option<&'a str>) -> Self {
+        self.tenant_id = tenant_id;
+        self
+    }
+
+    /// Include a resolved system prompt in the key inputs.
+    #[must_use]
+    pub fn with_system_prompt(mut self, system_prompt: Option<&'a str>) -> Self {
+        self.system_prompt = system_prompt;
+        self
+    }
 }
 
 /// Pluggable key derivation strategy for the response cache.
@@ -93,7 +106,7 @@ pub trait CacheKeyStrategy: Send + Sync + 'static {
     ///
     /// Determinism is required: identical inputs must produce identical outputs
     /// across calls **and** across process restarts.  Built-in implementations
-    /// satisfy this by using a fixed-seed ahash [`RandomState`] (see
+    /// satisfy this by hashing the canonical body with SHA-256 (see
     /// module-level docs).
     fn key_for(&self, input: &CacheKeyInput<'_>) -> (u64, String);
 }
@@ -118,9 +131,7 @@ impl CacheKeyStrategy for ExactHashStrategy {
             input.tenant_id.unwrap_or(""),
             input.system_prompt.unwrap_or(""),
         );
-        let mut hasher = seeded_hasher();
-        body.hash(&mut hasher);
-        (hasher.finish(), body)
+        key_and_body(body)
     }
 }
 
@@ -145,9 +156,7 @@ impl CacheKeyStrategy for SystemPromptAwareStrategy {
             input.params_json,
             input.system_prompt.unwrap_or(""),
         );
-        let mut hasher = seeded_hasher();
-        body.hash(&mut hasher);
-        (hasher.finish(), body)
+        key_and_body(body)
     }
 }
 
@@ -171,9 +180,7 @@ impl CacheKeyStrategy for TenantScopedStrategy {
             input.params_json,
             input.system_prompt.unwrap_or(""),
         );
-        let mut hasher = seeded_hasher();
-        body.hash(&mut hasher);
-        (hasher.finish(), body)
+        key_and_body(body)
     }
 }
 
@@ -195,6 +202,104 @@ mod tests {
             tenant_id,
             system_prompt,
         }
+    }
+
+    /// Each built-in strategy must produce a fixed SHA-256 key vector. The
+    /// digest is deterministic, so the expected canonical body and digest hex
+    /// are hard-coded: changing the body shape or the hash algorithm
+    /// invalidates every persisted cache entry and must update these values
+    /// deliberately.
+    #[test]
+    fn built_in_strategies_produce_fixed_sha256_vectors() {
+        let i = input(
+            "gpt-4",
+            r#"[{"role":"user","content":"hi"}]"#,
+            "{}",
+            Some("acme"),
+            Some("help"),
+        );
+
+        let expected: [(&dyn CacheKeyStrategy, &str, &str); 3] = [
+            (
+                &ExactHashStrategy,
+                r#"gpt-4|[{"role":"user","content":"hi"}]|{}|acme|help"#,
+                "9f837aca6a12614cf32284fee18b76e01b688aa23bfd4a8a1555eac0358e3ff0",
+            ),
+            (
+                &SystemPromptAwareStrategy,
+                r#"gpt-4|[{"role":"user","content":"hi"}]|{}|help"#,
+                "609832df532894e6b09f4b71f83b79e6bc52ef7c7dc4a6e7f0535ff600fc24b5",
+            ),
+            (
+                &TenantScopedStrategy,
+                r#"tenant:acme|gpt-4|[{"role":"user","content":"hi"}]|{}|help"#,
+                "88c033ff8619057e868438159c77f94cd5bd8d52b4d0594c38aaed8f6d55282c",
+            ),
+        ];
+
+        for (strategy, expected_body, expected_hex) in expected {
+            let (key, body) = strategy.key_for(&i);
+            assert_eq!(body, expected_body, "canonical body changed");
+            assert_eq!(
+                hex::encode(Sha256::digest(body.as_bytes())),
+                expected_hex,
+                "SHA-256 digest of the canonical body changed"
+            );
+            assert_eq!(
+                key,
+                u64::from_str_radix(&expected_hex[..16], 16).expect("first eight digest bytes are hex"),
+                "u64 key must be the first eight digest bytes, big-endian"
+            );
+        }
+    }
+
+    // Run only in a fresh process so the keys are recomputed without any parent-process state.
+    #[test]
+    #[ignore]
+    #[expect(
+        clippy::print_stdout,
+        reason = "the parent test reads the keys from this process's stdout"
+    )]
+    fn cache_keys_child_process() {
+        let i = input(
+            "gpt-4",
+            r#"[{"role":"user","content":"hi"}]"#,
+            "{}",
+            Some("acme"),
+            Some("help"),
+        );
+        for strategy in [
+            &ExactHashStrategy as &dyn CacheKeyStrategy,
+            &SystemPromptAwareStrategy,
+            &TenantScopedStrategy,
+        ] {
+            println!("CACHE_KEY={}", strategy.key_for(&i).0);
+        }
+    }
+
+    #[test]
+    fn cache_keys_are_stable_across_processes() {
+        let keys = || {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cache_key::tests::cache_keys_child_process",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "child process failed: {output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let keys: Vec<String> = stdout
+                .lines()
+                .filter(|line| line.starts_with("CACHE_KEY="))
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(keys.len(), 3, "all strategies must be exercised: {stdout}");
+            keys
+        };
+        assert_eq!(keys(), keys(), "cache keys must survive process restarts");
     }
 
     #[test]

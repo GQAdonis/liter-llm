@@ -16,25 +16,34 @@
 //! (state is behind `Arc`) so we clone the service per call — this is a cheap
 //! series of `Arc` reference-count bumps.
 //!
-//! Tower's [`BoxCloneService`](tower::util::BoxCloneService) is `Send` but not
-//! `Sync` (its inner trait object is `dyn ... + Send`).  Since [`LlmClient`]
-//! requires `Sync`, we wrap the service in a [`std::sync::Mutex`] that is held
-//! only for the brief duration of `Clone::clone` (a few `Arc` ref-count bumps).
-//! This makes `ManagedClient` `Sync` with negligible contention.
+//! The stack is stored as a
+//! [`BoxCloneSyncService`](tower::util::BoxCloneSyncService), whose inner trait
+//! object is `Send + Sync`, so cloning it needs no lock and [`ManagedClient`]
+//! stays `Sync` (as [`LlmClient`] requires).
+//!
+//! # Composing the stack yourself
+//!
+//! [`ManagedClient::from_parts`] wraps any caller-composed
+//! `Service<LlmRequest, Response = LlmResponse, Error = LiterLlmError>` in the
+//! typed [`LlmClient`] surface, so an application can supply its own layers or
+//! reorder the standard ones instead of accepting the default order that
+//! [`ManagedClient::new`] builds from [`ClientConfig`].
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use tower::util::BoxCloneSyncService;
 use tower::{Layer, Service};
 
 use super::config::ClientConfig;
-use super::{BatchClient, BoxFuture, BoxStream, DefaultClient, FileClient, LlmClient, ResponseClient};
+use super::{BatchClient, BoxFuture, BoxStream, CallOptions, DefaultClient, FileClient, LlmClient, ResponseClient};
 use crate::error::{LiterLlmError, Result};
 #[cfg(feature = "opendal-cache")]
 use crate::tower::OpenDalCacheStore;
 use crate::tower::types::{LlmRequest, LlmResponse};
 use crate::tower::{
-    BudgetLayer, BudgetState, CacheBackend, CacheLayer, CooldownLayer, CostTrackingLayer, HealthCheckLayer, HooksLayer,
-    InFlightLimitLayer, LlmService, ModelRateLimitLayer, TracingLayer,
+    BudgetLayer, BudgetState, CacheBackend, CacheLayer, CacheStateLayer, CooldownLayer, CostTrackingLayer,
+    HealthCheckLayer, HooksLayer, InFlightLimitLayer, LlmService, ModelRateLimitLayer, TracingLayer,
 };
 use crate::types::audio::{CreateSpeechRequest, CreateTranscriptionRequest, TranscriptionResponse};
 use crate::types::batch::{BatchListQuery, BatchListResponse, BatchObject, CreateBatchRequest};
@@ -50,32 +59,11 @@ use crate::types::{
     ModelsListResponse,
 };
 
-/// A `Send + Sync` wrapper around [`tower::util::BoxCloneService`].
+/// The boxed Tower stack that inference calls are routed through.
 ///
-/// `BoxCloneService` is `Send` but not `Sync` because its inner trait object
-/// only requires `Send`.  All our concrete middleware services *are* `Sync`
-/// (they store shared state behind `Arc`), so wrapping in a `Mutex` is safe
-/// and incurs negligible overhead — the lock is held only for the duration of
-/// `Clone::clone` (a handful of `Arc` ref-count bumps).
-struct SyncService {
-    inner: Mutex<tower::util::BoxCloneService<LlmRequest, LlmResponse, LiterLlmError>>,
-}
-
-impl SyncService {
-    /// Clone the inner service out of the mutex, returning an owned mutable
-    /// service that can be `.call()`-ed.
-    ///
-    /// If a previous call panicked while holding the lock, the mutex is
-    /// poisoned.  Recovery is safe here because the lock guards only the
-    /// `Clone::clone` step — the inner `BoxCloneService` state is unchanged
-    /// by a panic during cloning.
-    fn clone_service(&self) -> tower::util::BoxCloneService<LlmRequest, LlmResponse, LiterLlmError> {
-        match self.inner.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
-    }
-}
+/// Its inner trait object is `Send + Sync`, so cloning the stack per call
+/// takes no lock and `ManagedClient` stays `Sync`.
+type ManagedStack = BoxCloneSyncService<LlmRequest, LlmResponse, LiterLlmError>;
 
 /// A managed LLM client that wraps [`DefaultClient`] with optional Tower
 /// middleware (cache, cooldown, rate limiting, health checks, cost tracking,
@@ -86,8 +74,29 @@ impl SyncService {
 /// composed into a service stack.  Otherwise requests pass straight through
 /// to the inner [`DefaultClient`].
 ///
+/// To supply your own layer instances, or to choose the order, compose the
+/// stack with [`tower::ServiceBuilder`] over [`LlmService`] and wrap it with
+/// [`ManagedClient::from_parts`].
+///
 /// `ManagedClient` implements [`LlmClient`] and can be used everywhere a
 /// `DefaultClient` is expected.
+///
+/// # Calls that bypass the middleware stack
+///
+/// Three method families go straight to the inner [`DefaultClient`] and never
+/// pass through the Tower layers:
+///
+/// - **Files** ([`FileClient`]) and **batches** ([`BatchClient`]) are
+///   administrative operations: they move bytes and jobs around but generate no
+///   model output, so budget, rate limit, cache, guardrail, hook, cost and
+///   tracing layers have nothing to enforce.
+/// - **Responses** ([`ResponseClient`], `create_response` and
+///   `create_response_stream`) do generate and bill model output, but
+///   [`LlmRequestKind`](crate::tower::types::LlmRequestKind) has no Responses
+///   variant, so the stack cannot carry the request (see #519). This is
+///   interim: the first Responses call on a client with middleware configured
+///   logs one `tracing::warn!`. `retrieve_response` and `cancel_response` are
+///   administrative, like files and batches.
 #[cfg_attr(alef, alef(skip))]
 pub struct ManagedClient {
     /// The raw client — used directly when no middleware is configured, and
@@ -96,15 +105,19 @@ pub struct ManagedClient {
 
     /// When `Some`, requests are routed through this Tower service stack
     /// instead of going directly to `inner`.
-    service: Option<SyncService>,
+    service: Option<ManagedStack>,
 
     /// Budget state handle, exposed so callers can query accumulated spend.
     /// `None` when no budget middleware is configured.
     budget_state: Option<Arc<BudgetState>>,
+
+    /// Set once the interim Responses-bypass warning has been emitted, so a
+    /// client warns once instead of on every call.
+    responses_bypass_warned: AtomicBool,
 }
 
-// ~keep SAFETY: `SyncService` wraps a `Mutex<BoxCloneService>` which is `Send + Sync`.
-// ~keep `Arc<DefaultClient>` and `Arc<BudgetState>` are both `Send + Sync`.
+// ~keep SAFETY: `Arc<DefaultClient>` and `Arc<BudgetState>` are both `Send + Sync`,
+// ~keep and `ManagedStack` keeps its trait object `Send + Sync`.
 
 impl ManagedClient {
     /// Build a managed client.
@@ -117,6 +130,15 @@ impl ManagedClient {
     /// corresponding Tower layers are composed into a service stack.
     /// Otherwise requests pass straight through to the inner client.
     ///
+    /// # Default stack order
+    ///
+    /// When enabled, the layers wrap the base [`LlmService`] in this order
+    /// (innermost first): in-flight limit, cache, health check, cooldown,
+    /// per-model rate limit, cost tracking, budget, hooks, tracing, and the
+    /// cache-state scope outermost. To choose your own layers or order, build
+    /// the stack with [`tower::ServiceBuilder`] and use
+    /// [`ManagedClient::from_parts`].
+    ///
     /// # Errors
     ///
     /// Returns an error if the underlying [`DefaultClient`] cannot be
@@ -124,6 +146,41 @@ impl ManagedClient {
     pub fn new(config: ClientConfig, model_hint: Option<&str>) -> Result<Self> {
         let client = DefaultClient::new(config.clone(), model_hint)?;
         Self::from_client(client, &config)
+    }
+
+    /// Wrap an already-composed Tower `stack` so its layers serve the typed
+    /// [`LlmClient`] methods.
+    ///
+    /// `stack` is any service whose request, response and error types sit on
+    /// the Tower boundary, so its layers can be arbitrary and in any order:
+    ///
+    /// ```rust,ignore
+    /// let stack = ServiceBuilder::new()
+    ///     .layer(my_logging_layer)
+    ///     .layer(CacheLayer::new(cache_cfg))
+    ///     .service(LlmService::new(client.clone()));
+    /// let client = ManagedClient::from_parts(client, stack);
+    /// ```
+    ///
+    /// `client` is the [`DefaultClient`] the stack delegates its inference
+    /// calls to. It also serves the calls that never enter the stack — files,
+    /// batches and responses (see [`ManagedClient`]).
+    ///
+    /// Unlike [`ManagedClient::new`], this reads no middleware options from
+    /// [`ClientConfig`] and cannot see a budget layer's state, so
+    /// [`ManagedClient::budget_state`] returns `None`; keep your own handle to
+    /// the state you gave the layer.
+    pub fn from_parts<S>(client: DefaultClient, stack: S) -> Self
+    where
+        S: Service<LlmRequest, Response = LlmResponse, Error = LiterLlmError> + Clone + Send + Sync + 'static,
+        S::Future: Send + 'static,
+    {
+        Self {
+            inner: Arc::new(client),
+            service: Some(BoxCloneSyncService::new(stack)),
+            budget_state: None,
+            responses_bypass_warned: AtomicBool::new(false),
+        }
     }
 
     /// Wrap an already-built `client` with the middleware described by `config`.
@@ -136,6 +193,7 @@ impl ManagedClient {
             inner,
             service,
             budget_state,
+            responses_bypass_warned: AtomicBool::new(false),
         })
     }
 
@@ -164,7 +222,7 @@ impl ManagedClient {
     /// [`LlmResponse`].
     fn call_service(&self, req: LlmRequest) -> BoxFuture<'static, Result<LlmResponse>> {
         let mut svc = match self.service.as_ref() {
-            Some(s) => s.clone_service(),
+            Some(svc) => svc.clone(),
             None => {
                 return Box::pin(async {
                     Err(LiterLlmError::InternalError {
@@ -174,6 +232,25 @@ impl ManagedClient {
             }
         };
         Box::pin(async move { svc.call(req).await })
+    }
+
+    /// Emit the interim Responses-bypass warning once per client.
+    ///
+    /// Only warns when middleware is configured; with no stack there is nothing
+    /// being bypassed.
+    fn warn_responses_bypass(&self) {
+        if self.service.is_none() || self.responses_bypass_warned.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // ~keep The stack cannot carry a Responses call until #519 adds the variants,
+        // ~keep so name the endpoint and the layers that do not apply.
+        tracing::warn!(
+            endpoint = "/v1/responses",
+            "the Responses endpoint (/v1/responses) is not covered by the middleware stack: \
+             create_response and create_response_stream go straight to the provider because the stack has \
+             no Responses request kind yet (see #519), so budget, rate limit, cache, guardrails, hooks, \
+             cost tracking and tracing do not apply to these calls"
+        );
     }
 }
 
@@ -185,7 +262,7 @@ impl ManagedClient {
 fn build_service_stack(
     config: &ClientConfig,
     client: Arc<DefaultClient>,
-) -> Result<(Option<SyncService>, Option<Arc<BudgetState>>)> {
+) -> Result<(Option<ManagedStack>, Option<Arc<BudgetState>>)> {
     let has_cache = config.cache_config.is_some();
     let has_budget = config.budget_config.is_some();
     let has_hooks = !config.hooks.is_empty();
@@ -213,13 +290,11 @@ fn build_service_stack(
 
     let mut budget_state: Option<Arc<BudgetState>> = None;
 
-    type Bcs = tower::util::BoxCloneService<LlmRequest, LlmResponse, LiterLlmError>;
-
-    let svc: Bcs = tower::util::BoxCloneService::new(base);
+    let svc: ManagedStack = BoxCloneSyncService::new(base);
 
     let svc = if let Some(ref in_flight_cfg) = config.in_flight_limit_config {
         let layer = InFlightLimitLayer::new(in_flight_cfg.clone())?;
-        tower::util::BoxCloneService::new(layer.layer(svc))
+        BoxCloneSyncService::new(layer.layer(svc))
     } else {
         svc
     };
@@ -245,34 +320,37 @@ fn build_service_stack(
                 }
             }
         };
-        tower::util::BoxCloneService::new(layer.layer(svc))
+        BoxCloneSyncService::new(layer.layer(svc))
     } else {
         svc
     };
 
     let svc = if let Some(interval) = config.health_check_interval {
         let layer = HealthCheckLayer::new(interval);
-        tower::util::BoxCloneService::new(layer.layer(svc))
+        BoxCloneSyncService::new(layer.layer(svc))
     } else {
         svc
     };
 
     let svc = if let Some(duration) = config.cooldown_duration {
         let layer = CooldownLayer::new(duration);
-        tower::util::BoxCloneService::new(layer.layer(svc))
+        BoxCloneSyncService::new(layer.layer(svc))
     } else {
         svc
     };
 
     let svc = if let Some(ref rl_cfg) = config.rate_limit_config {
         let layer = ModelRateLimitLayer::new(rl_cfg.clone());
-        tower::util::BoxCloneService::new(layer.layer(svc))
+        BoxCloneSyncService::new(layer.layer(svc))
     } else {
         svc
     };
 
     let svc = if has_cost {
-        tower::util::BoxCloneService::new(CostTrackingLayer.layer(svc))
+        match config.pricing.clone() {
+            Some(pricing) => BoxCloneSyncService::new(CostTrackingLayer::with_pricing_source(pricing).layer(svc)),
+            None => BoxCloneSyncService::new(CostTrackingLayer.layer(svc)),
+        }
     } else {
         svc
     };
@@ -280,34 +358,54 @@ fn build_service_stack(
     let svc = if let Some(ref budget_cfg) = config.budget_config {
         let state = Arc::new(BudgetState::new());
         budget_state = Some(Arc::clone(&state));
-        let layer = BudgetLayer::new(budget_cfg.clone(), state);
-        tower::util::BoxCloneService::new(layer.layer(svc))
+        let layer = match config.pricing.clone() {
+            Some(pricing) => BudgetLayer::with_pricing_source(budget_cfg.clone(), state, pricing),
+            None => BudgetLayer::new(budget_cfg.clone(), state),
+        };
+        BoxCloneSyncService::new(layer.layer(svc))
     } else {
         svc
     };
 
     let svc = if has_hooks {
         let layer = HooksLayer::new(config.hooks.clone());
-        tower::util::BoxCloneService::new(layer.layer(svc))
+        BoxCloneSyncService::new(layer.layer(svc))
     } else {
         svc
     };
 
     let svc = if has_tracing {
-        tower::util::BoxCloneService::new(TracingLayer.layer(svc))
+        BoxCloneSyncService::new(TracingLayer.layer(svc))
     } else {
         svc
     };
 
-    Ok((Some(SyncService { inner: Mutex::new(svc) }), budget_state))
+    // ~keep Outermost so a cache hit is visible to every charging layer. The core
+    // ~keep budget, rate-limit and cost layers also scope the cell themselves when
+    // ~keep no outer scope exists; this keeps a single cell for the whole stack.
+    let svc = if config.cache_config.is_some() {
+        BoxCloneSyncService::new(CacheStateLayer.layer(svc))
+    } else {
+        svc
+    };
+
+    Ok((Some(svc), budget_state))
 }
 
 impl LlmClient for ManagedClient {
     fn chat(&self, req: ChatCompletionRequest) -> BoxFuture<'_, Result<ChatCompletionResponse>> {
+        self.chat_with(req, CallOptions::new())
+    }
+
+    fn chat_with(
+        &self,
+        req: ChatCompletionRequest,
+        options: CallOptions,
+    ) -> BoxFuture<'_, Result<ChatCompletionResponse>> {
         if self.service.is_none() {
-            return self.inner.chat(req);
+            return self.inner.chat_with(req, options);
         }
-        let fut = self.call_service(LlmRequest::Chat(req));
+        let fut = self.call_service(LlmRequest::Chat(req).with_options(options));
         Box::pin(async move {
             match fut.await? {
                 LlmResponse::Chat(r) => Ok(r),
@@ -322,10 +420,18 @@ impl LlmClient for ManagedClient {
         &self,
         req: ChatCompletionRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ChatCompletionChunk>>>> {
+        self.chat_stream_with(req, CallOptions::new())
+    }
+
+    fn chat_stream_with(
+        &self,
+        req: ChatCompletionRequest,
+        options: CallOptions,
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ChatCompletionChunk>>>> {
         if self.service.is_none() {
-            return self.inner.chat_stream(req);
+            return self.inner.chat_stream_with(req, options);
         }
-        let fut = self.call_service(LlmRequest::ChatStream(req));
+        let fut = self.call_service(LlmRequest::ChatStream(req).with_options(options));
         Box::pin(async move {
             match fut.await? {
                 LlmResponse::ChatStream(s) => Ok(s),
@@ -337,10 +443,14 @@ impl LlmClient for ManagedClient {
     }
 
     fn embed(&self, req: EmbeddingRequest) -> BoxFuture<'_, Result<EmbeddingResponse>> {
+        self.embed_with(req, CallOptions::new())
+    }
+
+    fn embed_with(&self, req: EmbeddingRequest, options: CallOptions) -> BoxFuture<'_, Result<EmbeddingResponse>> {
         if self.service.is_none() {
-            return self.inner.embed(req);
+            return self.inner.embed_with(req, options);
         }
-        let fut = self.call_service(LlmRequest::Embed(req));
+        let fut = self.call_service(LlmRequest::Embed(req).with_options(options));
         Box::pin(async move {
             match fut.await? {
                 LlmResponse::Embed(r) => Ok(r),
@@ -472,8 +582,8 @@ impl LlmClient for ManagedClient {
     }
 }
 
-// ~keep File operations bypass Tower middleware because they are administrative, not model inference.
-
+/// File operations bypass the Tower stack: they are administrative and
+/// generate no model output. See [`ManagedClient`] for all bypassing calls.
 impl FileClient for ManagedClient {
     fn create_file(&self, req: CreateFileRequest) -> BoxFuture<'_, Result<FileObject>> {
         self.inner.create_file(req)
@@ -496,6 +606,8 @@ impl FileClient for ManagedClient {
     }
 }
 
+/// Batch operations bypass the Tower stack: they are administrative and
+/// generate no model output. See [`ManagedClient`] for all bypassing calls.
 impl BatchClient for ManagedClient {
     fn create_batch(&self, req: CreateBatchRequest) -> BoxFuture<'_, Result<BatchObject>> {
         self.inner.create_batch(req)
@@ -514,8 +626,12 @@ impl BatchClient for ManagedClient {
     }
 }
 
+/// Responses calls bypass the Tower stack: they generate model output, but the
+/// stack has no Responses request kind until #519, so the client warns once on
+/// the first bypass. See [`ManagedClient`] for all bypassing calls.
 impl ResponseClient for ManagedClient {
     fn create_response(&self, req: CreateResponseRequest) -> BoxFuture<'_, Result<ResponseObject>> {
+        self.warn_responses_bypass();
         self.inner.create_response(req)
     }
 
@@ -523,6 +639,7 @@ impl ResponseClient for ManagedClient {
         &self,
         req: CreateResponseRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ResponseStreamEvent>>>> {
+        self.warn_responses_bypass();
         self.inner.create_response_stream(req)
     }
 
@@ -538,7 +655,89 @@ impl ResponseClient for ManagedClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
     use crate::client::ClientConfigBuilder;
+
+    /// Collects the messages of the warnings that a closure logs.
+    struct WarningLog(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::field::Visit for WarningLog {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+    }
+
+    struct WarningSubscriber(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarningSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                event.record(&mut WarningLog(Arc::clone(&self.0)));
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn response_request() -> CreateResponseRequest {
+        CreateResponseRequest {
+            model: "gpt-5".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Verify the interim Responses warning fires once per client, not per
+    /// call, and names the bypassed endpoint.
+    #[test]
+    fn responses_bypass_warns_once_per_client() {
+        use crate::tower::BudgetConfig;
+
+        let config = ClientConfigBuilder::new("test-key")
+            .budget(BudgetConfig::default())
+            .build();
+        let client = ManagedClient::new(config, None).expect("should build");
+
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(WarningSubscriber(Arc::clone(&warnings)), || {
+            drop(client.create_response(response_request()));
+            drop(client.create_response(response_request()));
+            drop(client.create_response_stream(response_request()));
+        });
+
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "expected one warning per client, got {warnings:?}");
+        assert!(warnings[0].contains("/v1/responses"), "{warnings:?}");
+    }
+
+    /// Verify a client without middleware warns nothing, since nothing is
+    /// bypassed.
+    #[test]
+    fn responses_bypass_is_silent_without_middleware() {
+        let client = ManagedClient::new(ClientConfig::new("test-key"), None).expect("should build");
+
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(WarningSubscriber(Arc::clone(&warnings)), || {
+            drop(client.create_response(response_request()));
+            drop(client.create_response_stream(response_request()));
+        });
+
+        let warnings = warnings.lock().unwrap();
+        assert!(
+            warnings.is_empty(),
+            "expected no warning without middleware, got {warnings:?}"
+        );
+    }
 
     /// Verify that `ManagedClient` with no middleware config has no service
     /// stack and `has_middleware()` returns false.
@@ -633,34 +832,5 @@ mod tests {
             .build();
         let client = ManagedClient::new(config, None).expect("should build");
         assert!(!client.has_middleware());
-    }
-
-    /// Verify the poisoned-mutex recovery pattern used in `clone_service`.
-    ///
-    /// This documents and proves that `Err(PoisonError).into_inner()` safely
-    /// recovers the guarded value after a panic while holding the lock.
-    #[test]
-    fn poisoned_mutex_recovers_clone() {
-        use std::sync::Arc;
-        use std::sync::Mutex;
-        use std::thread;
-
-        let m = Arc::new(Mutex::new(String::from("inner")));
-        let m2 = Arc::clone(&m);
-
-        let _ = thread::spawn(move || {
-            let _guard = m2.lock().expect("acquiring test mutex should succeed");
-            panic!("intentional panic to poison the mutex");
-        })
-        .join();
-
-        assert!(m.is_poisoned(), "mutex should be poisoned after thread panic");
-
-        let cloned = match m.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
-
-        assert_eq!(cloned, "inner", "recovered value must match original");
     }
 }

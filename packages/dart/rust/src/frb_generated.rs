@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1393177636;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 194527175;
 
 // Section: executor
 
@@ -1999,6 +1999,90 @@ fn wire__crate__create_cache_config_from_json_impl(
         },
     )
 }
+fn wire__crate__create_cache_control_from_json_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "create_cache_control_from_json",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_json = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::create_cache_control_from_json(api_json)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__create_cache_ttl_from_json_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "create_cache_ttl_from_json",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_json = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::create_cache_ttl_from_json(api_json)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__create_cache_type_from_json_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "create_cache_type_from_json",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_json = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::create_cache_type_from_json(api_json)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__create_catalog_info_from_json_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2217,6 +2301,34 @@ fn wire__crate__create_choice_from_json_impl(
             move |context| {
                 transform_result_sse::<_, String>((move || {
                     let output_ok = crate::create_choice_from_json(api_json)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__create_citation_entry_from_json_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "create_citation_entry_from_json",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_json = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::create_citation_entry_from_json(api_json)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -4508,6 +4620,34 @@ fn wire__crate__create_search_result_from_json_impl(
         },
     )
 }
+fn wire__crate__create_server_tool_block_from_json_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "create_server_tool_block_from_json",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_json = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::create_server_tool_block_from_json(api_json)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__create_specific_function_from_json_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -5560,6 +5700,35 @@ fn wire__crate__unregister_custom_provider_impl(
         },
     )
 }
+fn wire__crate__validate_tools_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "validate_tools",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_provider = <String>::sse_decode(&mut deserializer);
+            let api_tools = <Vec<crate::ChatCompletionTool>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, AlefBridgeError>((move || {
+                    let output_ok = crate::validate_tools(api_provider, api_tools)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 
 // Section: static_checks
 
@@ -5582,6 +5751,9 @@ const _: fn() = || {
         let _: Option<crate::FunctionCall> = AssistantMessage.function_call;
         let _: Option<String> = AssistantMessage.reasoning_content;
         let _: Option<Vec<crate::ThinkingBlock>> = AssistantMessage.thinking_blocks;
+        let _: Option<Vec<String>> = AssistantMessage.thought_signatures;
+        let _: Option<Vec<crate::ServerToolBlock>> = AssistantMessage.server_tool_blocks;
+        let _: Option<Vec<crate::CitationEntry>> = AssistantMessage.citations;
     }
     match None::<crate::AssistantPart>.unwrap() {
         crate::AssistantPart::Text { text } => {
@@ -5676,6 +5848,11 @@ const _: fn() = || {
         let _: i64 = CacheConfig.max_entries;
         let _: i64 = CacheConfig.ttl;
         let _: crate::CacheBackend = CacheConfig.backend;
+    }
+    {
+        let CacheControl = None::<crate::CacheControl>.unwrap();
+        let _: crate::CacheType = CacheControl.cache_type;
+        let _: Option<crate::CacheTtl> = CacheControl.ttl;
     }
     {
         let CatalogInfo = None::<crate::CatalogInfo>.unwrap();
@@ -5798,6 +5975,11 @@ const _: fn() = || {
         let _: Option<String> = Choice.logprobs;
     }
     {
+        let CitationEntry = None::<crate::CitationEntry>.unwrap();
+        let _: Option<String> = CitationEntry.citation;
+        let _: Option<i64> = CitationEntry.text_offset;
+    }
+    {
         let ClientOptions = None::<crate::ClientOptions>.unwrap();
         let _: String = ClientOptions.api_key;
         let _: Option<String> = ClientOptions.base_url;
@@ -5813,17 +5995,30 @@ const _: fn() = || {
         let _: u64 = CompletionTokensDetails.reasoning_tokens;
     }
     match None::<crate::ContentPart>.unwrap() {
-        crate::ContentPart::Text { text } => {
+        crate::ContentPart::Text { text, cache_control } => {
             let _: String = text;
+            let _: Option<crate::CacheControl> = cache_control;
         }
-        crate::ContentPart::ImageUrl { image_url } => {
+        crate::ContentPart::ImageUrl {
+            image_url,
+            cache_control,
+        } => {
             let _: crate::ImageUrl = image_url;
+            let _: Option<crate::CacheControl> = cache_control;
         }
-        crate::ContentPart::Document { document } => {
+        crate::ContentPart::Document {
+            document,
+            cache_control,
+        } => {
             let _: crate::DocumentContent = document;
+            let _: Option<crate::CacheControl> = cache_control;
         }
-        crate::ContentPart::InputAudio { input_audio } => {
+        crate::ContentPart::InputAudio {
+            input_audio,
+            cache_control,
+        } => {
             let _: crate::AudioContent = input_audio;
+            let _: Option<crate::CacheControl> = cache_control;
         }
     }
     {
@@ -6434,6 +6629,14 @@ const _: fn() = || {
         let _: Option<String> = SearchResult.date;
     }
     {
+        let ServerToolBlock = None::<crate::ServerToolBlock>.unwrap();
+        let _: Option<String> = ServerToolBlock.block;
+        let _: Option<String> = ServerToolBlock.partial_json;
+        let _: Option<i64> = ServerToolBlock.index;
+        let _: Option<i64> = ServerToolBlock.text_offset;
+        let _: Option<i64> = ServerToolBlock.tool_call_offset;
+    }
+    {
         let SpecificFunction = None::<crate::SpecificFunction>.unwrap();
         let _: String = SpecificFunction.name;
     }
@@ -6465,6 +6668,8 @@ const _: fn() = || {
         let _: Option<String> = StreamDelta.refusal;
         let _: Option<String> = StreamDelta.reasoning_content;
         let _: Option<Vec<crate::ThinkingBlock>> = StreamDelta.thinking_blocks;
+        let _: Option<Vec<crate::ServerToolBlock>> = StreamDelta.server_tool_blocks;
+        let _: Option<Vec<crate::CitationEntry>> = StreamDelta.citations;
     }
     {
         let StreamFunctionCall = None::<crate::StreamFunctionCall>.unwrap();
@@ -6481,6 +6686,7 @@ const _: fn() = || {
         let _: Option<String> = StreamToolCall.id;
         let _: Option<crate::ToolType> = StreamToolCall.call_type;
         let _: Option<crate::StreamFunctionCall> = StreamToolCall.function;
+        let _: Option<String> = StreamToolCall.thought_signature;
     }
     {
         let SystemMessage = None::<crate::SystemMessage>.unwrap();
@@ -6516,6 +6722,7 @@ const _: fn() = || {
         let _: crate::UserContent = ToolMessage.content;
         let _: String = ToolMessage.tool_call_id;
         let _: Option<String> = ToolMessage.name;
+        let _: Option<bool> = ToolMessage.is_error;
     }
     {
         let TranscriptionResponse = None::<crate::TranscriptionResponse>.unwrap();
@@ -6726,6 +6933,9 @@ impl SseDecode for crate::AssistantMessage {
         let mut var_functionCall = <Option<crate::FunctionCall>>::sse_decode(deserializer);
         let mut var_reasoningContent = <Option<String>>::sse_decode(deserializer);
         let mut var_thinkingBlocks = <Option<Vec<crate::ThinkingBlock>>>::sse_decode(deserializer);
+        let mut var_thoughtSignatures = <Option<Vec<String>>>::sse_decode(deserializer);
+        let mut var_serverToolBlocks = <Option<Vec<crate::ServerToolBlock>>>::sse_decode(deserializer);
+        let mut var_citations = <Option<Vec<crate::CitationEntry>>>::sse_decode(deserializer);
         return crate::AssistantMessage {
             content: var_content,
             name: var_name,
@@ -6734,6 +6944,9 @@ impl SseDecode for crate::AssistantMessage {
             function_call: var_functionCall,
             reasoning_content: var_reasoningContent,
             thinking_blocks: var_thinkingBlocks,
+            thought_signatures: var_thoughtSignatures,
+            server_tool_blocks: var_serverToolBlocks,
+            citations: var_citations,
         };
     }
 }
@@ -7016,6 +7229,41 @@ impl SseDecode for crate::CacheConfig {
     }
 }
 
+impl SseDecode for crate::CacheControl {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_cacheType = <crate::CacheType>::sse_decode(deserializer);
+        let mut var_ttl = <Option<crate::CacheTtl>>::sse_decode(deserializer);
+        return crate::CacheControl {
+            cache_type: var_cacheType,
+            ttl: var_ttl,
+        };
+    }
+}
+
+impl SseDecode for crate::CacheTtl {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::CacheTtl::FiveMinutes,
+            1 => crate::CacheTtl::OneHour,
+            _ => unreachable!("Invalid variant for CacheTtl: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::CacheType {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::CacheType::Ephemeral,
+            _ => unreachable!("Invalid variant for CacheType: {}", inner),
+        };
+    }
+}
+
 impl SseDecode for crate::CatalogInfo {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -7288,6 +7536,18 @@ impl SseDecode for crate::CircuitState {
     }
 }
 
+impl SseDecode for crate::CitationEntry {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_citation = <Option<String>>::sse_decode(deserializer);
+        let mut var_textOffset = <Option<i64>>::sse_decode(deserializer);
+        return crate::CitationEntry {
+            citation: var_citation,
+            text_offset: var_textOffset,
+        };
+    }
+}
+
 impl SseDecode for crate::ClientOptions {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -7329,22 +7589,34 @@ impl SseDecode for crate::ContentPart {
         match tag_ {
             0 => {
                 let mut var_text = <String>::sse_decode(deserializer);
-                return crate::ContentPart::Text { text: var_text };
+                let mut var_cacheControl = <Option<crate::CacheControl>>::sse_decode(deserializer);
+                return crate::ContentPart::Text {
+                    text: var_text,
+                    cache_control: var_cacheControl,
+                };
             }
             1 => {
                 let mut var_imageUrl = <crate::ImageUrl>::sse_decode(deserializer);
+                let mut var_cacheControl = <Option<crate::CacheControl>>::sse_decode(deserializer);
                 return crate::ContentPart::ImageUrl {
                     image_url: var_imageUrl,
+                    cache_control: var_cacheControl,
                 };
             }
             2 => {
                 let mut var_document = <crate::DocumentContent>::sse_decode(deserializer);
-                return crate::ContentPart::Document { document: var_document };
+                let mut var_cacheControl = <Option<crate::CacheControl>>::sse_decode(deserializer);
+                return crate::ContentPart::Document {
+                    document: var_document,
+                    cache_control: var_cacheControl,
+                };
             }
             3 => {
                 let mut var_inputAudio = <crate::AudioContent>::sse_decode(deserializer);
+                let mut var_cacheControl = <Option<crate::CacheControl>>::sse_decode(deserializer);
                 return crate::ContentPart::InputAudio {
                     input_audio: var_inputAudio,
+                    cache_control: var_cacheControl,
                 };
             }
             _ => {
@@ -7972,6 +8244,18 @@ impl SseDecode for Vec<crate::Choice> {
     }
 }
 
+impl SseDecode for Vec<crate::CitationEntry> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::CitationEntry>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::ContentPart> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -8255,6 +8539,18 @@ impl SseDecode for Vec<crate::SearchResult> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::SearchResult>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::ServerToolBlock> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::ServerToolBlock>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -9033,6 +9329,28 @@ impl SseDecode for Option<bool> {
     }
 }
 
+impl SseDecode for Option<crate::CacheControl> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::CacheControl>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::CacheTtl> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::CacheTtl>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::CatalogInfo> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -9363,6 +9681,17 @@ impl SseDecode for Option<Vec<crate::ChatCompletionTool>> {
     }
 }
 
+impl SseDecode for Option<Vec<crate::CitationEntry>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<Vec<crate::CitationEntry>>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<Vec<crate::LlmProviderConfig>> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -9412,6 +9741,17 @@ impl SseDecode for Option<Vec<crate::ResponseTool>> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<Vec<crate::ResponseTool>>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<Vec<crate::ServerToolBlock>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<Vec<crate::ServerToolBlock>>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -9803,6 +10143,24 @@ impl SseDecode for crate::SearchResult {
     }
 }
 
+impl SseDecode for crate::ServerToolBlock {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_block = <Option<String>>::sse_decode(deserializer);
+        let mut var_partialJson = <Option<String>>::sse_decode(deserializer);
+        let mut var_index = <Option<i64>>::sse_decode(deserializer);
+        let mut var_textOffset = <Option<i64>>::sse_decode(deserializer);
+        let mut var_toolCallOffset = <Option<i64>>::sse_decode(deserializer);
+        return crate::ServerToolBlock {
+            block: var_block,
+            partial_json: var_partialJson,
+            index: var_index,
+            text_offset: var_textOffset,
+            tool_call_offset: var_toolCallOffset,
+        };
+    }
+}
+
 impl SseDecode for crate::SpecificFunction {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -9867,6 +10225,8 @@ impl SseDecode for crate::StreamDelta {
         let mut var_refusal = <Option<String>>::sse_decode(deserializer);
         let mut var_reasoningContent = <Option<String>>::sse_decode(deserializer);
         let mut var_thinkingBlocks = <Option<Vec<crate::ThinkingBlock>>>::sse_decode(deserializer);
+        let mut var_serverToolBlocks = <Option<Vec<crate::ServerToolBlock>>>::sse_decode(deserializer);
+        let mut var_citations = <Option<Vec<crate::CitationEntry>>>::sse_decode(deserializer);
         return crate::StreamDelta {
             role: var_role,
             content: var_content,
@@ -9875,6 +10235,8 @@ impl SseDecode for crate::StreamDelta {
             refusal: var_refusal,
             reasoning_content: var_reasoningContent,
             thinking_blocks: var_thinkingBlocks,
+            server_tool_blocks: var_serverToolBlocks,
+            citations: var_citations,
         };
     }
 }
@@ -9921,11 +10283,13 @@ impl SseDecode for crate::StreamToolCall {
         let mut var_id = <Option<String>>::sse_decode(deserializer);
         let mut var_callType = <Option<crate::ToolType>>::sse_decode(deserializer);
         let mut var_function = <Option<crate::StreamFunctionCall>>::sse_decode(deserializer);
+        let mut var_thoughtSignature = <Option<String>>::sse_decode(deserializer);
         return crate::StreamToolCall {
             index: var_index,
             id: var_id,
             call_type: var_callType,
             function: var_function,
+            thought_signature: var_thoughtSignature,
         };
     }
 }
@@ -10017,10 +10381,12 @@ impl SseDecode for crate::ToolMessage {
         let mut var_content = <crate::UserContent>::sse_decode(deserializer);
         let mut var_toolCallId = <String>::sse_decode(deserializer);
         let mut var_name = <Option<String>>::sse_decode(deserializer);
+        let mut var_isError = <Option<bool>>::sse_decode(deserializer);
         return crate::ToolMessage {
             content: var_content,
             tool_call_id: var_toolCallId,
             name: var_name,
+            is_error: var_isError,
         };
     }
 }
@@ -10227,145 +10593,151 @@ fn pde_ffi_dispatcher_primary_impl(
         52 => wire__crate__create_cache_backend_from_json_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(feature = "tower")]
         53 => wire__crate__create_cache_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__create_catalog_info_from_json_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__create_catalog_model_from_json_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__create_catalog_refresh_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__create_chat_completion_chunk_from_json_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__create_chat_completion_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__create_chat_completion_response_from_json_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__create_chat_completion_tool_from_json_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__create_choice_from_json_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__create_cache_control_from_json_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__create_cache_ttl_from_json_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__create_cache_type_from_json_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__create_catalog_info_from_json_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__create_catalog_model_from_json_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__create_catalog_refresh_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__create_chat_completion_chunk_from_json_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__create_chat_completion_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__create_chat_completion_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__create_chat_completion_tool_from_json_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__create_choice_from_json_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__create_citation_entry_from_json_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(any(feature = "native-http", feature = "wasm-http"))]
-        62 => wire__crate__create_client_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__create_client_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(any(feature = "native-http", feature = "wasm-http"))]
-        63 => wire__crate__create_client_from_json_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__create_client_from_json_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(any(feature = "native-http", feature = "wasm-http"))]
-        64 => wire__crate__create_client_options_from_json_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__create_client_options_from_json_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(feature = "native-http")]
-        65 => wire__crate__create_client_with_options_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__create_completion_tokens_details_from_json_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__create_content_part_from_json_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__create_create_batch_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__create_create_file_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        70 => wire__crate__create_create_image_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__create_create_response_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__create_create_speech_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        73 => wire__crate__create_create_transcription_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        74 => wire__crate__create_custom_provider_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        75 => wire__crate__create_decoded_data_url_from_json_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__create_delete_response_from_json_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__create_developer_message_from_json_impl(port, ptr, rust_vec_len, data_len),
-        78 => wire__crate__create_document_content_from_json_impl(port, ptr, rust_vec_len, data_len),
-        79 => wire__crate__create_embedding_content_part_from_json_impl(port, ptr, rust_vec_len, data_len),
-        80 => wire__crate__create_embedding_format_from_json_impl(port, ptr, rust_vec_len, data_len),
-        81 => wire__crate__create_embedding_input_from_json_impl(port, ptr, rust_vec_len, data_len),
-        82 => wire__crate__create_embedding_object_from_json_impl(port, ptr, rust_vec_len, data_len),
-        83 => wire__crate__create_embedding_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        84 => wire__crate__create_embedding_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__create_client_with_options_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__create_completion_tokens_details_from_json_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__create_content_part_from_json_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__create_create_batch_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        73 => wire__crate__create_create_file_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        74 => wire__crate__create_create_image_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        75 => wire__crate__create_create_response_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        76 => wire__crate__create_create_speech_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__create_create_transcription_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__create_custom_provider_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        79 => wire__crate__create_decoded_data_url_from_json_impl(port, ptr, rust_vec_len, data_len),
+        80 => wire__crate__create_delete_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        81 => wire__crate__create_developer_message_from_json_impl(port, ptr, rust_vec_len, data_len),
+        82 => wire__crate__create_document_content_from_json_impl(port, ptr, rust_vec_len, data_len),
+        83 => wire__crate__create_embedding_content_part_from_json_impl(port, ptr, rust_vec_len, data_len),
+        84 => wire__crate__create_embedding_format_from_json_impl(port, ptr, rust_vec_len, data_len),
+        85 => wire__crate__create_embedding_input_from_json_impl(port, ptr, rust_vec_len, data_len),
+        86 => wire__crate__create_embedding_object_from_json_impl(port, ptr, rust_vec_len, data_len),
+        87 => wire__crate__create_embedding_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        88 => wire__crate__create_embedding_response_from_json_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(feature = "tower")]
-        85 => wire__crate__create_enforcement_from_json_impl(port, ptr, rust_vec_len, data_len),
-        86 => wire__crate__create_file_list_query_from_json_impl(port, ptr, rust_vec_len, data_len),
-        87 => wire__crate__create_file_list_response_from_json_impl(port, ptr, rust_vec_len, data_len),
-        88 => wire__crate__create_file_object_from_json_impl(port, ptr, rust_vec_len, data_len),
-        89 => wire__crate__create_file_purpose_from_json_impl(port, ptr, rust_vec_len, data_len),
-        90 => wire__crate__create_finish_reason_from_json_impl(port, ptr, rust_vec_len, data_len),
-        91 => wire__crate__create_function_call_from_json_impl(port, ptr, rust_vec_len, data_len),
-        92 => wire__crate__create_function_definition_from_json_impl(port, ptr, rust_vec_len, data_len),
-        93 => wire__crate__create_function_message_from_json_impl(port, ptr, rust_vec_len, data_len),
-        94 => wire__crate__create_image_detail_from_json_impl(port, ptr, rust_vec_len, data_len),
-        95 => wire__crate__create_image_from_json_impl(port, ptr, rust_vec_len, data_len),
-        96 => wire__crate__create_image_url_from_json_impl(port, ptr, rust_vec_len, data_len),
-        97 => wire__crate__create_images_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        89 => wire__crate__create_enforcement_from_json_impl(port, ptr, rust_vec_len, data_len),
+        90 => wire__crate__create_file_list_query_from_json_impl(port, ptr, rust_vec_len, data_len),
+        91 => wire__crate__create_file_list_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        92 => wire__crate__create_file_object_from_json_impl(port, ptr, rust_vec_len, data_len),
+        93 => wire__crate__create_file_purpose_from_json_impl(port, ptr, rust_vec_len, data_len),
+        94 => wire__crate__create_finish_reason_from_json_impl(port, ptr, rust_vec_len, data_len),
+        95 => wire__crate__create_function_call_from_json_impl(port, ptr, rust_vec_len, data_len),
+        96 => wire__crate__create_function_definition_from_json_impl(port, ptr, rust_vec_len, data_len),
+        97 => wire__crate__create_function_message_from_json_impl(port, ptr, rust_vec_len, data_len),
+        98 => wire__crate__create_image_detail_from_json_impl(port, ptr, rust_vec_len, data_len),
+        99 => wire__crate__create_image_from_json_impl(port, ptr, rust_vec_len, data_len),
+        100 => wire__crate__create_image_url_from_json_impl(port, ptr, rust_vec_len, data_len),
+        101 => wire__crate__create_images_response_from_json_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(feature = "tower")]
-        98 => wire__crate__create_in_flight_limit_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        99 => wire__crate__create_json_schema_format_from_json_impl(port, ptr, rust_vec_len, data_len),
-        100 => wire__crate__create_llm_budget_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        101 => wire__crate__create_llm_cache_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        102 => wire__crate__create_llm_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        103 => wire__crate__create_llm_in_flight_limit_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        104 => wire__crate__create_llm_provider_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        105 => wire__crate__create_llm_rate_limit_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        106 => wire__crate__create_message_from_json_impl(port, ptr, rust_vec_len, data_len),
-        107 => wire__crate__create_modality_from_json_impl(port, ptr, rust_vec_len, data_len),
-        108 => wire__crate__create_model_info_from_json_impl(port, ptr, rust_vec_len, data_len),
-        109 => wire__crate__create_model_object_from_json_impl(port, ptr, rust_vec_len, data_len),
-        110 => wire__crate__create_model_tier_from_json_impl(port, ptr, rust_vec_len, data_len),
-        111 => wire__crate__create_models_list_response_from_json_impl(port, ptr, rust_vec_len, data_len),
-        112 => wire__crate__create_moderation_categories_from_json_impl(port, ptr, rust_vec_len, data_len),
-        113 => wire__crate__create_moderation_category_scores_from_json_impl(port, ptr, rust_vec_len, data_len),
-        114 => wire__crate__create_moderation_input_from_json_impl(port, ptr, rust_vec_len, data_len),
-        115 => wire__crate__create_moderation_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        116 => wire__crate__create_moderation_response_from_json_impl(port, ptr, rust_vec_len, data_len),
-        117 => wire__crate__create_moderation_result_from_json_impl(port, ptr, rust_vec_len, data_len),
-        118 => wire__crate__create_ocr_document_from_json_impl(port, ptr, rust_vec_len, data_len),
-        119 => wire__crate__create_ocr_image_from_json_impl(port, ptr, rust_vec_len, data_len),
-        120 => wire__crate__create_ocr_page_from_json_impl(port, ptr, rust_vec_len, data_len),
-        121 => wire__crate__create_ocr_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        122 => wire__crate__create_ocr_response_from_json_impl(port, ptr, rust_vec_len, data_len),
-        123 => wire__crate__create_page_dimensions_from_json_impl(port, ptr, rust_vec_len, data_len),
-        124 => wire__crate__create_prompt_tokens_details_from_json_impl(port, ptr, rust_vec_len, data_len),
-        125 => wire__crate__create_provider_capabilities_from_json_impl(port, ptr, rust_vec_len, data_len),
-        126 => wire__crate__create_provider_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        102 => wire__crate__create_in_flight_limit_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        103 => wire__crate__create_json_schema_format_from_json_impl(port, ptr, rust_vec_len, data_len),
+        104 => wire__crate__create_llm_budget_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        105 => wire__crate__create_llm_cache_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        106 => wire__crate__create_llm_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        107 => wire__crate__create_llm_in_flight_limit_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        108 => wire__crate__create_llm_provider_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        109 => wire__crate__create_llm_rate_limit_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        110 => wire__crate__create_message_from_json_impl(port, ptr, rust_vec_len, data_len),
+        111 => wire__crate__create_modality_from_json_impl(port, ptr, rust_vec_len, data_len),
+        112 => wire__crate__create_model_info_from_json_impl(port, ptr, rust_vec_len, data_len),
+        113 => wire__crate__create_model_object_from_json_impl(port, ptr, rust_vec_len, data_len),
+        114 => wire__crate__create_model_tier_from_json_impl(port, ptr, rust_vec_len, data_len),
+        115 => wire__crate__create_models_list_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        116 => wire__crate__create_moderation_categories_from_json_impl(port, ptr, rust_vec_len, data_len),
+        117 => wire__crate__create_moderation_category_scores_from_json_impl(port, ptr, rust_vec_len, data_len),
+        118 => wire__crate__create_moderation_input_from_json_impl(port, ptr, rust_vec_len, data_len),
+        119 => wire__crate__create_moderation_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        120 => wire__crate__create_moderation_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        121 => wire__crate__create_moderation_result_from_json_impl(port, ptr, rust_vec_len, data_len),
+        122 => wire__crate__create_ocr_document_from_json_impl(port, ptr, rust_vec_len, data_len),
+        123 => wire__crate__create_ocr_image_from_json_impl(port, ptr, rust_vec_len, data_len),
+        124 => wire__crate__create_ocr_page_from_json_impl(port, ptr, rust_vec_len, data_len),
+        125 => wire__crate__create_ocr_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        126 => wire__crate__create_ocr_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        127 => wire__crate__create_page_dimensions_from_json_impl(port, ptr, rust_vec_len, data_len),
+        128 => wire__crate__create_prompt_tokens_details_from_json_impl(port, ptr, rust_vec_len, data_len),
+        129 => wire__crate__create_provider_capabilities_from_json_impl(port, ptr, rust_vec_len, data_len),
+        130 => wire__crate__create_provider_config_from_json_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(feature = "tower")]
-        127 => wire__crate__create_rate_limit_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        128 => wire__crate__create_reasoning_effort_from_json_impl(port, ptr, rust_vec_len, data_len),
-        129 => wire__crate__create_refresh_outcome_from_json_impl(port, ptr, rust_vec_len, data_len),
-        130 => wire__crate__create_rerank_document_from_json_impl(port, ptr, rust_vec_len, data_len),
-        131 => wire__crate__create_rerank_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        132 => wire__crate__create_rerank_response_from_json_impl(port, ptr, rust_vec_len, data_len),
-        133 => wire__crate__create_rerank_result_document_from_json_impl(port, ptr, rust_vec_len, data_len),
-        134 => wire__crate__create_rerank_result_from_json_impl(port, ptr, rust_vec_len, data_len),
-        135 => wire__crate__create_response_format_from_json_impl(port, ptr, rust_vec_len, data_len),
-        136 => wire__crate__create_response_object_from_json_impl(port, ptr, rust_vec_len, data_len),
-        137 => wire__crate__create_response_output_item_from_json_impl(port, ptr, rust_vec_len, data_len),
-        138 => wire__crate__create_response_tool_from_json_impl(port, ptr, rust_vec_len, data_len),
-        139 => wire__crate__create_response_usage_from_json_impl(port, ptr, rust_vec_len, data_len),
-        140 => wire__crate__create_search_request_from_json_impl(port, ptr, rust_vec_len, data_len),
-        141 => wire__crate__create_search_response_from_json_impl(port, ptr, rust_vec_len, data_len),
-        142 => wire__crate__create_search_result_from_json_impl(port, ptr, rust_vec_len, data_len),
-        143 => wire__crate__create_specific_function_from_json_impl(port, ptr, rust_vec_len, data_len),
-        144 => wire__crate__create_specific_tool_choice_from_json_impl(port, ptr, rust_vec_len, data_len),
-        145 => wire__crate__create_stop_sequence_from_json_impl(port, ptr, rust_vec_len, data_len),
-        146 => wire__crate__create_stream_choice_from_json_impl(port, ptr, rust_vec_len, data_len),
-        147 => wire__crate__create_stream_delta_from_json_impl(port, ptr, rust_vec_len, data_len),
-        148 => wire__crate__create_stream_format_from_json_impl(port, ptr, rust_vec_len, data_len),
-        149 => wire__crate__create_stream_function_call_from_json_impl(port, ptr, rust_vec_len, data_len),
-        150 => wire__crate__create_stream_options_from_json_impl(port, ptr, rust_vec_len, data_len),
-        151 => wire__crate__create_stream_tool_call_from_json_impl(port, ptr, rust_vec_len, data_len),
-        152 => wire__crate__create_system_message_from_json_impl(port, ptr, rust_vec_len, data_len),
-        153 => wire__crate__create_thinking_block_from_json_impl(port, ptr, rust_vec_len, data_len),
-        154 => wire__crate__create_tool_call_from_json_impl(port, ptr, rust_vec_len, data_len),
-        155 => wire__crate__create_tool_choice_from_json_impl(port, ptr, rust_vec_len, data_len),
-        156 => wire__crate__create_tool_choice_mode_from_json_impl(port, ptr, rust_vec_len, data_len),
-        157 => wire__crate__create_tool_message_from_json_impl(port, ptr, rust_vec_len, data_len),
-        158 => wire__crate__create_tool_type_from_json_impl(port, ptr, rust_vec_len, data_len),
-        159 => wire__crate__create_transcription_response_from_json_impl(port, ptr, rust_vec_len, data_len),
-        160 => wire__crate__create_transcription_segment_from_json_impl(port, ptr, rust_vec_len, data_len),
-        161 => wire__crate__create_usage_from_json_impl(port, ptr, rust_vec_len, data_len),
-        162 => wire__crate__create_user_content_from_json_impl(port, ptr, rust_vec_len, data_len),
-        163 => wire__crate__create_user_message_from_json_impl(port, ptr, rust_vec_len, data_len),
+        131 => wire__crate__create_rate_limit_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        132 => wire__crate__create_reasoning_effort_from_json_impl(port, ptr, rust_vec_len, data_len),
+        133 => wire__crate__create_refresh_outcome_from_json_impl(port, ptr, rust_vec_len, data_len),
+        134 => wire__crate__create_rerank_document_from_json_impl(port, ptr, rust_vec_len, data_len),
+        135 => wire__crate__create_rerank_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        136 => wire__crate__create_rerank_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        137 => wire__crate__create_rerank_result_document_from_json_impl(port, ptr, rust_vec_len, data_len),
+        138 => wire__crate__create_rerank_result_from_json_impl(port, ptr, rust_vec_len, data_len),
+        139 => wire__crate__create_response_format_from_json_impl(port, ptr, rust_vec_len, data_len),
+        140 => wire__crate__create_response_object_from_json_impl(port, ptr, rust_vec_len, data_len),
+        141 => wire__crate__create_response_output_item_from_json_impl(port, ptr, rust_vec_len, data_len),
+        142 => wire__crate__create_response_tool_from_json_impl(port, ptr, rust_vec_len, data_len),
+        143 => wire__crate__create_response_usage_from_json_impl(port, ptr, rust_vec_len, data_len),
+        144 => wire__crate__create_search_request_from_json_impl(port, ptr, rust_vec_len, data_len),
+        145 => wire__crate__create_search_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        146 => wire__crate__create_search_result_from_json_impl(port, ptr, rust_vec_len, data_len),
+        147 => wire__crate__create_server_tool_block_from_json_impl(port, ptr, rust_vec_len, data_len),
+        148 => wire__crate__create_specific_function_from_json_impl(port, ptr, rust_vec_len, data_len),
+        149 => wire__crate__create_specific_tool_choice_from_json_impl(port, ptr, rust_vec_len, data_len),
+        150 => wire__crate__create_stop_sequence_from_json_impl(port, ptr, rust_vec_len, data_len),
+        151 => wire__crate__create_stream_choice_from_json_impl(port, ptr, rust_vec_len, data_len),
+        152 => wire__crate__create_stream_delta_from_json_impl(port, ptr, rust_vec_len, data_len),
+        153 => wire__crate__create_stream_format_from_json_impl(port, ptr, rust_vec_len, data_len),
+        154 => wire__crate__create_stream_function_call_from_json_impl(port, ptr, rust_vec_len, data_len),
+        155 => wire__crate__create_stream_options_from_json_impl(port, ptr, rust_vec_len, data_len),
+        156 => wire__crate__create_stream_tool_call_from_json_impl(port, ptr, rust_vec_len, data_len),
+        157 => wire__crate__create_system_message_from_json_impl(port, ptr, rust_vec_len, data_len),
+        158 => wire__crate__create_thinking_block_from_json_impl(port, ptr, rust_vec_len, data_len),
+        159 => wire__crate__create_tool_call_from_json_impl(port, ptr, rust_vec_len, data_len),
+        160 => wire__crate__create_tool_choice_from_json_impl(port, ptr, rust_vec_len, data_len),
+        161 => wire__crate__create_tool_choice_mode_from_json_impl(port, ptr, rust_vec_len, data_len),
+        162 => wire__crate__create_tool_message_from_json_impl(port, ptr, rust_vec_len, data_len),
+        163 => wire__crate__create_tool_type_from_json_impl(port, ptr, rust_vec_len, data_len),
+        164 => wire__crate__create_transcription_response_from_json_impl(port, ptr, rust_vec_len, data_len),
+        165 => wire__crate__create_transcription_segment_from_json_impl(port, ptr, rust_vec_len, data_len),
+        166 => wire__crate__create_usage_from_json_impl(port, ptr, rust_vec_len, data_len),
+        167 => wire__crate__create_user_content_from_json_impl(port, ptr, rust_vec_len, data_len),
+        168 => wire__crate__create_user_message_from_json_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(any(feature = "native-http", feature = "wasm-http"))]
-        164 => wire__crate__create_wait_for_batch_config_from_json_impl(port, ptr, rust_vec_len, data_len),
-        165 => wire__crate__decode_data_url_impl(port, ptr, rust_vec_len, data_len),
-        166 => wire__crate__encode_data_url_impl(port, ptr, rust_vec_len, data_len),
+        169 => wire__crate__create_wait_for_batch_config_from_json_impl(port, ptr, rust_vec_len, data_len),
+        170 => wire__crate__decode_data_url_impl(port, ptr, rust_vec_len, data_len),
+        171 => wire__crate__encode_data_url_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(any(
             all(any(feature = "native-http", feature = "opendal-cache"), not(target_os = "windows")),
             all(any(feature = "native-http", feature = "opendal-cache"), target_os = "windows")
         ))]
-        167 => wire__crate__ensure_crypto_provider_impl(port, ptr, rust_vec_len, data_len),
-        168 => wire__crate__exact_model_info_impl(port, ptr, rust_vec_len, data_len),
-        169 => wire__crate__install_catalog_overlay_from_str_impl(port, ptr, rust_vec_len, data_len),
-        170 => wire__crate__list_catalog_models_impl(port, ptr, rust_vec_len, data_len),
-        171 => wire__crate__liter_llm_error_error_type_impl(port, ptr, rust_vec_len, data_len),
-        172 => wire__crate__liter_llm_error_get_retry_after_impl(port, ptr, rust_vec_len, data_len),
-        173 => wire__crate__liter_llm_error_is_transient_impl(port, ptr, rust_vec_len, data_len),
-        174 => wire__crate__liter_llm_error_status_code_impl(port, ptr, rust_vec_len, data_len),
-        175 => wire__crate__model_info_impl(port, ptr, rust_vec_len, data_len),
+        172 => wire__crate__ensure_crypto_provider_impl(port, ptr, rust_vec_len, data_len),
+        173 => wire__crate__exact_model_info_impl(port, ptr, rust_vec_len, data_len),
+        174 => wire__crate__install_catalog_overlay_from_str_impl(port, ptr, rust_vec_len, data_len),
+        175 => wire__crate__list_catalog_models_impl(port, ptr, rust_vec_len, data_len),
+        176 => wire__crate__liter_llm_error_error_type_impl(port, ptr, rust_vec_len, data_len),
+        177 => wire__crate__liter_llm_error_get_retry_after_impl(port, ptr, rust_vec_len, data_len),
+        178 => wire__crate__liter_llm_error_is_transient_impl(port, ptr, rust_vec_len, data_len),
+        179 => wire__crate__liter_llm_error_status_code_impl(port, ptr, rust_vec_len, data_len),
+        180 => wire__crate__model_info_impl(port, ptr, rust_vec_len, data_len),
         #[cfg(feature = "tower")]
-        176 => wire__crate__record_cost_usd_impl(port, ptr, rust_vec_len, data_len),
-        177 => wire__crate__refresh_catalog_impl(port, ptr, rust_vec_len, data_len),
-        178 => wire__crate__register_custom_provider_impl(port, ptr, rust_vec_len, data_len),
-        179 => wire__crate__unregister_custom_provider_impl(port, ptr, rust_vec_len, data_len),
+        181 => wire__crate__record_cost_usd_impl(port, ptr, rust_vec_len, data_len),
+        182 => wire__crate__refresh_catalog_impl(port, ptr, rust_vec_len, data_len),
+        183 => wire__crate__register_custom_provider_impl(port, ptr, rust_vec_len, data_len),
+        184 => wire__crate__unregister_custom_provider_impl(port, ptr, rust_vec_len, data_len),
+        185 => wire__crate__validate_tools_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -10512,6 +10884,9 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::AssistantMessage> {
             self.0.function_call.into_into_dart().into_dart(),
             self.0.reasoning_content.into_into_dart().into_dart(),
             self.0.thinking_blocks.into_into_dart().into_dart(),
+            self.0.thought_signatures.into_into_dart().into_dart(),
+            self.0.server_tool_blocks.into_into_dart().into_dart(),
+            self.0.citations.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -10798,6 +11173,53 @@ impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::CacheConfig>> for crate
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::CacheControl> {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.0.cache_type.into_into_dart().into_dart(),
+            self.0.ttl.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for FrbWrapper<crate::CacheControl> {}
+impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::CacheControl>> for crate::CacheControl {
+    fn into_into_dart(self) -> FrbWrapper<crate::CacheControl> {
+        self.into()
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::CacheTtl> {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self.0 {
+            crate::CacheTtl::FiveMinutes => 0.into_dart(),
+            crate::CacheTtl::OneHour => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for FrbWrapper<crate::CacheTtl> {}
+impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::CacheTtl>> for crate::CacheTtl {
+    fn into_into_dart(self) -> FrbWrapper<crate::CacheTtl> {
+        self.into()
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::CacheType> {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self.0 {
+            crate::CacheType::Ephemeral => 0.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for FrbWrapper<crate::CacheType> {}
+impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::CacheType>> for crate::CacheType {
+    fn into_into_dart(self) -> FrbWrapper<crate::CacheType> {
+        self.into()
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::CatalogInfo> {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -11041,6 +11463,22 @@ impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::CircuitState>> for crat
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::CitationEntry> {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.0.citation.into_into_dart().into_dart(),
+            self.0.text_offset.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for FrbWrapper<crate::CitationEntry> {}
+impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::CitationEntry>> for crate::CitationEntry {
+    fn into_into_dart(self) -> FrbWrapper<crate::CitationEntry> {
+        self.into()
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::ClientOptions> {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -11078,16 +11516,39 @@ impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::CompletionTokensDetails
 impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::ContentPart> {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self.0 {
-            crate::ContentPart::Text { text } => [0.into_dart(), text.into_into_dart().into_dart()].into_dart(),
-            crate::ContentPart::ImageUrl { image_url } => {
-                [1.into_dart(), image_url.into_into_dart().into_dart()].into_dart()
-            }
-            crate::ContentPart::Document { document } => {
-                [2.into_dart(), document.into_into_dart().into_dart()].into_dart()
-            }
-            crate::ContentPart::InputAudio { input_audio } => {
-                [3.into_dart(), input_audio.into_into_dart().into_dart()].into_dart()
-            }
+            crate::ContentPart::Text { text, cache_control } => [
+                0.into_dart(),
+                text.into_into_dart().into_dart(),
+                cache_control.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::ContentPart::ImageUrl {
+                image_url,
+                cache_control,
+            } => [
+                1.into_dart(),
+                image_url.into_into_dart().into_dart(),
+                cache_control.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::ContentPart::Document {
+                document,
+                cache_control,
+            } => [
+                2.into_dart(),
+                document.into_into_dart().into_dart(),
+                cache_control.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::ContentPart::InputAudio {
+                input_audio,
+                cache_control,
+            } => [
+                3.into_dart(),
+                input_audio.into_into_dart().into_dart(),
+                cache_control.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
             _ => {
                 unimplemented!("");
             }
@@ -12636,6 +13097,25 @@ impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::SearchResult>> for crat
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::ServerToolBlock> {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.0.block.into_into_dart().into_dart(),
+            self.0.partial_json.into_into_dart().into_dart(),
+            self.0.index.into_into_dart().into_dart(),
+            self.0.text_offset.into_into_dart().into_dart(),
+            self.0.tool_call_offset.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for FrbWrapper<crate::ServerToolBlock> {}
+impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::ServerToolBlock>> for crate::ServerToolBlock {
+    fn into_into_dart(self) -> FrbWrapper<crate::ServerToolBlock> {
+        self.into()
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::SpecificFunction> {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [self.0.name.into_into_dart().into_dart()].into_dart()
@@ -12711,6 +13191,8 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::StreamDelta> {
             self.0.refusal.into_into_dart().into_dart(),
             self.0.reasoning_content.into_into_dart().into_dart(),
             self.0.thinking_blocks.into_into_dart().into_dart(),
+            self.0.server_tool_blocks.into_into_dart().into_dart(),
+            self.0.citations.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -12774,6 +13256,7 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::StreamToolCall> {
             self.0.id.into_into_dart().into_dart(),
             self.0.call_type.into_into_dart().into_dart(),
             self.0.function.into_into_dart().into_dart(),
+            self.0.thought_signature.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -12880,6 +13363,7 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::ToolMessage> {
             self.0.content.into_into_dart().into_dart(),
             self.0.tool_call_id.into_into_dart().into_dart(),
             self.0.name.into_into_dart().into_dart(),
+            self.0.is_error.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -13163,6 +13647,9 @@ impl SseEncode for crate::AssistantMessage {
         <Option<crate::FunctionCall>>::sse_encode(self.function_call, serializer);
         <Option<String>>::sse_encode(self.reasoning_content, serializer);
         <Option<Vec<crate::ThinkingBlock>>>::sse_encode(self.thinking_blocks, serializer);
+        <Option<Vec<String>>>::sse_encode(self.thought_signatures, serializer);
+        <Option<Vec<crate::ServerToolBlock>>>::sse_encode(self.server_tool_blocks, serializer);
+        <Option<Vec<crate::CitationEntry>>>::sse_encode(self.citations, serializer);
     }
 }
 
@@ -13387,6 +13874,45 @@ impl SseEncode for crate::CacheConfig {
     }
 }
 
+impl SseEncode for crate::CacheControl {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::CacheType>::sse_encode(self.cache_type, serializer);
+        <Option<crate::CacheTtl>>::sse_encode(self.ttl, serializer);
+    }
+}
+
+impl SseEncode for crate::CacheTtl {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::CacheTtl::FiveMinutes => 0,
+                crate::CacheTtl::OneHour => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::CacheType {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::CacheType::Ephemeral => 0,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::CatalogInfo {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -13564,6 +14090,14 @@ impl SseEncode for crate::CircuitState {
     }
 }
 
+impl SseEncode for crate::CitationEntry {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<String>>::sse_encode(self.citation, serializer);
+        <Option<i64>>::sse_encode(self.text_offset, serializer);
+    }
+}
+
 impl SseEncode for crate::ClientOptions {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -13589,21 +14123,34 @@ impl SseEncode for crate::ContentPart {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         match self {
-            crate::ContentPart::Text { text } => {
+            crate::ContentPart::Text { text, cache_control } => {
                 <i32>::sse_encode(0, serializer);
                 <String>::sse_encode(text, serializer);
+                <Option<crate::CacheControl>>::sse_encode(cache_control, serializer);
             }
-            crate::ContentPart::ImageUrl { image_url } => {
+            crate::ContentPart::ImageUrl {
+                image_url,
+                cache_control,
+            } => {
                 <i32>::sse_encode(1, serializer);
                 <crate::ImageUrl>::sse_encode(image_url, serializer);
+                <Option<crate::CacheControl>>::sse_encode(cache_control, serializer);
             }
-            crate::ContentPart::Document { document } => {
+            crate::ContentPart::Document {
+                document,
+                cache_control,
+            } => {
                 <i32>::sse_encode(2, serializer);
                 <crate::DocumentContent>::sse_encode(document, serializer);
+                <Option<crate::CacheControl>>::sse_encode(cache_control, serializer);
             }
-            crate::ContentPart::InputAudio { input_audio } => {
+            crate::ContentPart::InputAudio {
+                input_audio,
+                cache_control,
+            } => {
                 <i32>::sse_encode(3, serializer);
                 <crate::AudioContent>::sse_encode(input_audio, serializer);
+                <Option<crate::CacheControl>>::sse_encode(cache_control, serializer);
             }
             _ => {
                 unimplemented!("");
@@ -14089,6 +14636,16 @@ impl SseEncode for Vec<crate::Choice> {
     }
 }
 
+impl SseEncode for Vec<crate::CitationEntry> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::CitationEntry>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::ContentPart> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -14325,6 +14882,16 @@ impl SseEncode for Vec<crate::SearchResult> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::SearchResult>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::ServerToolBlock> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::ServerToolBlock>::sse_encode(item, serializer);
         }
     }
 }
@@ -14899,6 +15466,26 @@ impl SseEncode for Option<bool> {
     }
 }
 
+impl SseEncode for Option<crate::CacheControl> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::CacheControl>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::CacheTtl> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::CacheTtl>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::CatalogInfo> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -15199,6 +15786,16 @@ impl SseEncode for Option<Vec<crate::ChatCompletionTool>> {
     }
 }
 
+impl SseEncode for Option<Vec<crate::CitationEntry>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <Vec<crate::CitationEntry>>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<Vec<crate::LlmProviderConfig>> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -15245,6 +15842,16 @@ impl SseEncode for Option<Vec<crate::ResponseTool>> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <Vec<crate::ResponseTool>>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<Vec<crate::ServerToolBlock>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <Vec<crate::ServerToolBlock>>::sse_encode(value, serializer);
         }
     }
 }
@@ -15540,6 +16147,17 @@ impl SseEncode for crate::SearchResult {
     }
 }
 
+impl SseEncode for crate::ServerToolBlock {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<String>>::sse_encode(self.block, serializer);
+        <Option<String>>::sse_encode(self.partial_json, serializer);
+        <Option<i64>>::sse_encode(self.index, serializer);
+        <Option<i64>>::sse_encode(self.text_offset, serializer);
+        <Option<i64>>::sse_encode(self.tool_call_offset, serializer);
+    }
+}
+
 impl SseEncode for crate::SpecificFunction {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -15593,6 +16211,8 @@ impl SseEncode for crate::StreamDelta {
         <Option<String>>::sse_encode(self.refusal, serializer);
         <Option<String>>::sse_encode(self.reasoning_content, serializer);
         <Option<Vec<crate::ThinkingBlock>>>::sse_encode(self.thinking_blocks, serializer);
+        <Option<Vec<crate::ServerToolBlock>>>::sse_encode(self.server_tool_blocks, serializer);
+        <Option<Vec<crate::CitationEntry>>>::sse_encode(self.citations, serializer);
     }
 }
 
@@ -15635,6 +16255,7 @@ impl SseEncode for crate::StreamToolCall {
         <Option<String>>::sse_encode(self.id, serializer);
         <Option<crate::ToolType>>::sse_encode(self.call_type, serializer);
         <Option<crate::StreamFunctionCall>>::sse_encode(self.function, serializer);
+        <Option<String>>::sse_encode(self.thought_signature, serializer);
     }
 }
 
@@ -15710,6 +16331,7 @@ impl SseEncode for crate::ToolMessage {
         <crate::UserContent>::sse_encode(self.content, serializer);
         <String>::sse_encode(self.tool_call_id, serializer);
         <Option<String>>::sse_encode(self.name, serializer);
+        <Option<bool>>::sse_encode(self.is_error, serializer);
     }
 }
 

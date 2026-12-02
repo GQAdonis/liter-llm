@@ -10,8 +10,8 @@ name: liter-llm
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:3e0dcb446dcc37cd4709da048b254902f8d7f825b553308c5d25074419895562
-Source-Hash: blake3:9b218e20701c9606ae4a1a4a7e4d1d6fd683a9d8f706fd47515ef28cd6ea07c7
+Content-Hash: blake3:406470d4e1c308bf0eddd5972ab0ea635100ac2b74ee7372d7bdb35c559b1302
+Source-Hash: blake3:1d13596a9423e4b9d7275b656852a3ec55becf932ea6489140c09e4ee9471c92
 Schema-Version: v1
 -->
 
@@ -61,9 +61,6 @@ building software; the proxy when centralizing access for multiple consumers.
 ```bash
 # Homebrew (macOS / Linux)
 brew install xberg-io/tap/liter-llm
-
-# or run it without a persistent install (the CLI proxy package self-installs the binary)
-pnpm dlx @xberg-io/liter-llm-cli@2.2.3 --help
 
 # or download a prebuilt binary from the latest GitHub release:
 #   https://github.com/xberg-io/liter-llm/releases/latest

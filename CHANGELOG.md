@@ -7,6 +7,111 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+*Nothing yet.*
+
+## [2.8.0] - 2026-12-01
+
+### Added
+
+- `ProxyServer::with_layer` and `with_layer_for` wrap any Tower layer outside every model's cache state, `with_secret_manager` registers a secret backend under a scheme and resolves model, alias and classifier API keys through it at startup, `with_service_factory` replaces model client construction, and `into_router` returns the router plus its `BackgroundTasks` so the embedder owns the listener (#558).
+- Typed `cache_control` on content parts, system messages and tool definitions, and `is_error` on tool messages, so prompt caching and error tool results no longer need `extra_body` or replacing `system`/`messages`/`tools`; Anthropic and Vertex Claude forward the markers, Bedrock maps `is_error` to the error tool-result status, and providers without the capability drop them (#547).
+- `ProviderAdapter` gains defaulted `accepts_cache_control`, `accepts_cache_control_for` and `accepts_tool_result_error` methods, which the client forwards, so a custom adapter's `transform_request` receives typed `cache_control` and `is_error` markers instead of having them stripped; the defaults keep existing adapters unchanged (#547, #606).
+- `TenantContext::with_limits` carries the per-key `RequestLimits` a resolver supplied, and `ProxyServer::with_key_resolver` keys now get the same per-key rate and budget enforcement as `[[keys]]` entries: `ResolvedKey::rpm`, `tpm` and `monthly_budget` are enforced through the existing `KeyLimitLayer`, `RateLimitStore` and `BudgetLedger` paths, on unary and realtime traffic, and a resolver's updated limits apply on the next request without a rebuild (#531).
+- Azure managed identity, workload identity and certificate credential providers, plus a configurable authority host for sovereign clouds (#562).
+- `LiterLlmError::upstream` keeps an HTTP reply's status, provider name, error `code` and `type`, request id, headers and a bounded, redacted body, so an operator can log the provider's own error and quote its request id (#545). A 408 is the exception: it stays the message-only `Timeout`, so `upstream()` returns `None` and only `status_code()` reports the status.
+- `ProxyServer::with_readiness_probe` registers embedder readiness probes that `/readyz` runs alongside the built-in ones, and `[server].drain_delay_secs` keeps the listener accepting after the first shutdown signal (#534).
+- `LlmRequest::with_context` carries a `TenantContext` — tenant, user, API key id and application attributes — shared behind an `Arc` so cloning is cheap, and `UsageEvent` reports the context's `user_id` and `api_key_id`; the proxy builds it from the authenticated key on the HTTP and MCP paths (#520).
+- Tower rate limiting learns the provider's own limits: `CooldownLayer` ends a cooldown at the error's `Retry-After`, bounded by `CooldownLayer::with_retry_after_bounds`; `ModelRateLimitLayer` records the delay of failed calls, including a rate-limit event inside a stream; and `RateLimitStore::observe_upstream` with `observe_provider_headers` reads the `x-ratelimit-*` and `anthropic-ratelimit-*` quota families. `ModelRateLimitLayer` does not call `observe_provider_headers` itself yet: reading successful replies needs response headers on `LlmResponse` (#519), so until then a caller holding them passes them to the store, whose next admission is rejected before the provider answers 429 again (#560).
+
+### Changed
+
+- **Breaking:** the extensible public types in the Rust API are now `#[non_exhaustive]`: the Tower request/response types (`LlmRequest`, `LlmRequestKind`, `LlmResponse`), tenant and resolver types (`ResolvedKey`, `KeyResolverError`, `TenantContext`, `RequestLimits`), observability types (`UsageEvent`, `CacheState`, `UsageEventOutcome`, `UsageSinkError`), guardrail types (`GuardrailStage`, `GuardrailContext`, `GuardrailDecision`, `CelAction`, `CelCompileError`, `OnMatch`), client and file config (`ClientConfig`, `FileConfig` and its section types, `HttpRetryPolicy`, `TransportConfig`, `WaitForBatchConfig`), the budget, cache, rate-limit, router and idempotency contexts and configs, the realtime event and response-stream types, provider policy and registry types, catalog pricing types, and the raw-exchange and vector-store value types. Build a struct with its constructor (`ClientConfig::new`, `ResolvedKey::new`, `UsageEvent::default`, `CostCheckContext::new`, `VectorMatch::new`, …) and set the remaining public fields, or use the matching `with_*` builder; a match on one of these enums needs a `_` arm. Types exported to the language bindings (`ChatCompletionRequest`, `ContentPart`, `ToolCall`, `FinishReason`, `CustomProviderConfig`, `LlmConfig`, `BudgetConfig` and the other binding-visible DTOs) stay exhaustive for now: alef 0.132.8 still emits struct literals for them, so marking them non-exhaustive would break the generated binding crates, and they follow once alef constructs such types through `Default`/setters. Part of the 2.8 API-break line (#519).
+- **Breaking:** `ResolvedKey` gains `rpm` and `tpm`, `TenantContext` gains `limits`, and `CostCheckContext` gains `budget_limit_usd`, so an exhaustive literal of any of them must set the new fields (`RequestLimits::default()` for no limits); a budget supplied this way is a per-key cap unless a configured `[[keys]]` limit covers the key or its tenant, and `CostCheckContext.api_key_id` is now filled from the request's context. The 2.8 line accepts these API breaks (#519, #531).
+- **Breaking:** `LlmConfig::into_client_builder` returns `Result<ClientConfigBuilder>`: a configured `providers` list becomes the client's own `ProviderRegistry`, so two configs can use one provider name with different hosts and loading a config no longer writes the process-wide registry. Rust callers add `?` (or `.expect(...)`) before `.build()`, and `register_custom_provider` remains the way to share a provider with every client (#518).
+- **Breaking:** `ProxyServer::serve` and `serve_with_shutdown` return the typed `ProxyServerError` instead of `Result<(), String>`, so startup, bind and serve failures can be matched; the CLI already flattens it to a string (#558).
+- **Breaking:** `SystemMessage`, `ToolMessage` and `ChatCompletionTool` gain an optional `cache_control` field (`ToolMessage` also gains `is_error`), and every `ContentPart` variant gains `cache_control`, so Rust callers that build these with an exhaustive literal must set the new field — `cache_control: None` on a `ContentPart` variant, and on the structs the field or `..Default::default()` where there is a `Default` (`SystemMessage` and `ToolMessage` have one, `ChatCompletionTool` does not); patterns that name every field must add `..`. Bindings expose the new `ContentPart` and `ToolMessage` members, while `SystemMessage` and `ChatCompletionTool` carry `cache_control` only where the binding honours `alef(skip)`. Prompt caching and error tool results need the fields, and the 2.8 line accepts these API breaks (#519, #547).
+- **Breaking:** `AssistantMessage` gains `thought_signatures` and `StreamToolCall` gains `thought_signature`. Rust callers that build either struct with an exhaustive literal must initialize the new field (or spread `..Default::default()`), and Java/Kotlin callers see one more record component — Java builds through the generated `builder()`, Kotlin passes the new named argument. Carrying the signatures outside the tool-call id needs the fields, and the 2.8 line accepts these API breaks (#519, #541).
+- **Breaking:** `LlmRequest` stores its identity only in the `TenantContext`: the public `tenant_id` field is gone and the context field is private, so `LlmRequest` struct literals no longer compile. Construct with the associated constructors (or `LlmRequest::from_kind`) and `with_context`/`with_tenant_id`, and read the tenant with `LlmRequest::tenant_id()`. `TenantContext` and `ResolvedKey` gain a `key_id` field and `UsageEvent` gains `user_id` and `api_key_id`, so literals of those types must set the new fields. The 2.8 line accepts these API breaks (#519, #520).
+- **Breaking:** `RateLimitExceeded` gains an `Upstream` variant for a provider-reported limit, so an exhaustive match on it needs a new arm. `RateLimitStore` gains a defaulted `observe_upstream`, so existing custom stores compile unchanged (#560).
+- **Breaking:** the nine `LiterLlmError` variants an HTTP reply maps to gain an internal `upstream` field; a downstream struct literal must set `upstream: None` (or the detail), and a match that names every field must add `..`. The classified variant, its `Display` output, `status_code` and `retry_after` are unchanged (#545).
+- **Kotlin:** the `upstream` detail on reply-derived `LiterLlmError` variants is Rust-only for now. Kotlin's generated constructors carry an always-null `String?` parameter because alef 0.132.8 does not strip binding-excluded error-variant fields (xberg-io/alef#986); pass `null` for it when you construct one, and the parameter disappears once the alef fix ships (#545).
+
+### Changed
+
+- Dependencies: `jsonschema` 0.63 → 0.64, and every workspace dependency refreshed to its latest compatible release (`cargo upgrade --incompatible`, `cargo update`).
+
+### Fixed
+
+- Under `OutboundPolicy::DenyPrivate`, the well-known metadata exemption now matches only the metadata origin (plain HTTP on the default port) instead of the bare address, so an overridable credential endpoint on a non-default port is refused; the built-in AWS, GCE and Azure metadata defaults keep working, and caller-configured Copilot endpoints never inherit the exemption (#608).
+- Per-key rate and budget limits now apply to keys an injected `KeyResolver` authenticates: the resolved `rpm`, `tpm` and `monthly_budget` travel on the request and are enforced through the existing `KeyLimitLayer`, `RateLimitStore` and `BudgetLedger` paths, on unary and realtime traffic. Spend is attributed to the resolved key id, so two keys of one tenant keep independent budgets, and hedging reads the same cap. Configured `[[keys]]` entries keep their limits and hot reload (#531).
+- File and etcd config watch provider tasks now exit when their config receiver drops, releasing the OS watcher or etcd stream after `BackgroundTasks::shutdown` instead of leaking until the next event (#558).
+- `/health/readiness` and `/readyz` now return 503 as soon as the proxy starts draining, and the listener stays open for `[server].drain_delay_secs` (default 0) before graceful shutdown begins, so a load balancer can observe the change instead of only seeing connection errors (#534).
+- Cache keys cover every output-affecting chat request field, and cache keys and idempotency body hashes are derived with SHA-256 instead of ahash; persisted cache and idempotency entries miss once after this upgrade (#521, #529).
+- Carry Gemini 3 function-call `thoughtSignature`s outside the tool-call id: the id stays short enough for other providers, and the signature still goes back on replay (#541).
+
+## [2.7.8] - 2026-11-28
+
+### Fixed
+
+- Accept an OpenAI-compatible chat completion whose reply omits `id` and an embeddings reply that omits `model`, as OpenVINO Model Server 2026.4.1 sends them; an omitted chat `id` is empty and therefore not unique across responses (#512).
+- Replay Gemini 3 function-call `thoughtSignature`s: the signature rides inside the tool-call id and is restored on the replayed `functionCall` part, so the second tool turn is no longer rejected with 400 (#513).
+
+## [2.7.7] - 2026-11-27
+
+### Changed
+
+- Drop `chrono` (RUSTSEC-2026-0543): the Vault `created_time` parser and the catalog generator use `jiff`, `rmcp` is bumped to 3.12 without its default `chrono` feature, and `cel-interpreter` keeps only `regex`, so the CEL `timestamp()` and `duration()` functions are no longer available in guardrail expressions.
+- Move to the toolchains v1.23.0 baseline and alef 0.132.7, and regenerate the bindings.
+- Upgrade dependencies within their current major versions.
+
+### Fixed
+
+- Keep system, developer and assistant content parts in Gemini and Vertex requests: messages whose content is an array of text parts were dropped or sent as an empty text part, and an empty system string no longer produces an empty `systemInstruction` (#510).
+- Publish the per-platform CLI npm packages when the root package already exists, so a platform package that missed the first run (such as `@xberg-io/liter-llm-cli-win32-arm64`) is backfilled by a rerun.
+- Pin unit-test pricing to a fixture catalog so a models.dev catalog refresh cannot change test results, and isolate the env-proxy test so it no longer fails on arm64 runners.
+
+## [2.7.6] - 2026-11-25
+
+### Added
+
+- Ship the CLI binary inside per-platform npm packages (`@xberg-io/liter-llm-cli-<os>-<cpu>-<libc>`) that the `@xberg-io/liter-llm-cli` launcher resolves first, so `npx` works in sandboxes without network access. The GitHub download remains the last-resort fallback. macOS x64 and Windows arm64 builds are best-effort.
+
+### Changed
+
+- Upgrade dependencies, including `gcp_auth` 0.13.
+
+## [2.7.5] - 2026-11-24
+
+### Fixed
+
+- Build the Linux x86_64 PHP extension on Ubuntu 24.04: the 26.04 runner image's clang 21 broke the ext-php-rs bindgen step.
+- Refresh the plugin `ai-rulez.lock` so the plugin runtime packaging check passes with ai-rulez 5.14.1.
+
+## [2.7.4] - 2026-11-22
+
+### Added
+
+- Publish the `liter-llm` CLI as npm (`@xberg-io/liter-llm-cli`) and PyPI (`liter-llm-cli`) packages with each release, and list the MCP server in the MCP Registry.
+
+### Changed
+
+- Update Cargo dependencies.
+- Pin the plugin MCP launcher to the release it ships with.
+- Regenerate the bindings with Alef 0.132.5: generated Node, WASM, Python, PHP, Java and Elixir output is lint-clean.
+
+## [2.7.3] - 2026-11-18
+
+### Fixed
+
+- Persistent cache keys are stable across process restarts; `ahash::RandomState::generate_with` mixed per-process randomness into the fixed seeds, so entries written by earlier versions are not reused (#497).
+- Registering a custom provider rejects an invalid API-key header name with `BadRequest` and leaves an existing provider of the same name unchanged (#498).
+- `ahash` is only a dependency of the `tower` feature, so the crate packages with warnings denied; this blocked the 2.7.1 and 2.7.2 crates.io releases.
+
+### Changed
+
+- Regenerate the bindings with Alef 0.130.4.
+- Updated dependencies, including `jsonwebtoken` 12, `rmcp` 3.11 and `ext-php-rs` 0.16.5; the Dart crate now requires libc 0.2.191, which restores the Apple `_dyld_*` symbols on iOS.
+
 ## [2.7.1] - 2026-11-13
 
 ### Fixed

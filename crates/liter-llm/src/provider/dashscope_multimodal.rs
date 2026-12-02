@@ -30,12 +30,14 @@ fn invalid(message: &str) -> LiterLlmError {
     LiterLlmError::BadRequest {
         message: message.into(),
         status: 400,
+        upstream: None,
     }
 }
 fn malformed() -> LiterLlmError {
     LiterLlmError::ServerError {
         message: "DashScope returned invalid, incomplete, or non-finite embeddings".into(),
         status: 502,
+        upstream: None,
     }
 }
 

@@ -24,7 +24,16 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::types::Usage;
+
+#[cfg(not(test))]
 const CATALOG_JSON: &str = include_str!("../schemas/catalog.json");
+
+/// Unit tests resolve against a small pinned catalog, not the models.dev sync:
+/// the scheduled sync adds and drops models (it dropped `openai/gpt-4`), which
+/// would otherwise break tests that only need a model with known pricing.
+#[cfg(test)]
+const CATALOG_JSON: &str = include_str!("cost/test_catalog.json");
 
 /// Bare (provider-less) model names resolve only for these providers, with
 /// alphabetically-first provider winning on a name collision. Every other
@@ -301,6 +310,7 @@ fn catalog_info_from_str(catalog_json: &str, origin: &str) -> std::result::Resul
 /// e.g. via direct deserialization in tests.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[cfg_attr(alef, alef(skip))]
+#[non_exhaustive]
 pub struct ModelPricing {
     /// Whether the catalog has meaningful per-token pricing for this model.
     #[serde(default)]
@@ -384,6 +394,7 @@ pub struct ModelPricing {
 /// prompt/context token count reaches `min_context_tokens`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[cfg_attr(alef, alef(skip))]
+#[non_exhaustive]
 pub struct PricingTier {
     /// The tier applies when the prompt/context token count is at least
     /// this value.
@@ -594,16 +605,34 @@ pub fn completion_cost_with_cache_details(
     cache_creation_tokens: u64,
     completion_tokens: u64,
 ) -> Option<f64> {
-    with_active_registry(|reg| {
-        compute_cost_in(
-            reg,
-            model,
-            prompt_tokens,
-            cached_tokens,
-            cache_creation_tokens,
-            completion_tokens,
-        )
-    })
+    source::compute_cost_for(
+        None,
+        model,
+        prompt_tokens,
+        cached_tokens,
+        cache_creation_tokens,
+        completion_tokens,
+    )
+}
+
+/// Calculate the estimated cost of a [`Usage`] block, including prompt-cache
+/// reads and writes.
+///
+/// Reads `cached_tokens` and `cache_creation_tokens` from
+/// [`PromptTokensDetails`](crate::types::PromptTokensDetails), then delegates
+/// to [`completion_cost_with_cache_details`].
+///
+/// Every tower cost path and [`ChatCompletionResponse::estimated_cost`] price a
+/// response through this function, so a layer cannot omit the cache-write
+/// surcharge. Bindings keep their existing `completion_cost*` surface.
+///
+/// Returns `None` for a model missing from the active pricing registry.
+///
+/// [`ChatCompletionResponse::estimated_cost`]: crate::types::ChatCompletionResponse::estimated_cost
+#[cfg_attr(alef, alef(skip))]
+#[must_use]
+pub fn usage_cost(model: &str, usage: &Usage) -> Option<f64> {
+    source::usage_cost_with_source(None, model, usage)
 }
 
 /// [`completion_cost_with_cache`], factored to operate over an explicit
@@ -946,6 +975,11 @@ fn with_active_registry<T>(mut f: impl FnMut(&HashMap<String, ModelPricing>) -> 
     }
     f(registry()?)
 }
+
+mod source;
+#[cfg(feature = "tower")]
+pub(crate) use source::model_is_priced;
+pub use source::{PricingSource, usage_cost_with_source};
 
 pub mod refresh;
 pub use refresh::{

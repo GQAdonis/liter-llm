@@ -204,6 +204,7 @@ fn transform_request_tool_result_image_part_maps_to_exact_anthropic_block() {
         content: UserContent::Parts(vec![ContentPart::image_data_url("data:image/png;base64,abc123")]),
         tool_call_id: "call_img".into(),
         name: None,
+        is_error: None,
     })];
     let mut body = serde_json::to_value(&messages).expect("messages must serialise");
     body = json!({"model": "claude-3-5-sonnet-20241022", "messages": body});
@@ -234,7 +235,7 @@ fn transform_request_tool_result_image_part_maps_to_exact_anthropic_block() {
 }
 
 #[test]
-fn transform_request_tool_result_document_part_degrades_to_text() {
+fn transform_request_tool_result_forwards_document_part_as_document_block() {
     let mut body = json!({
         "model": "claude-3-5-sonnet-20241022",
         "messages": [{
@@ -256,8 +257,93 @@ fn transform_request_tool_result_document_part_degrades_to_text() {
         .as_array()
         .expect("content should be an array");
     assert_eq!(result_content.len(), 1);
-    assert_eq!(result_content[0]["type"], "text");
-    assert_eq!(result_content[0]["text"], "[unsupported content in tool result]");
+    assert_eq!(
+        result_content[0],
+        json!({
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": "JVBERi0xLjQ="
+            }
+        })
+    );
+}
+
+#[test]
+fn transform_request_tool_result_audio_part_is_a_bad_request() {
+    let mut body = json!({
+        "model": "claude-3-5-sonnet-20241022",
+        "messages": [{
+            "role": "tool",
+            "tool_call_id": "call_audio",
+            "content": [{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}]
+        }]
+    });
+    let err = provider()
+        .transform_request(&mut body)
+        .expect_err("Anthropic has no audio block inside tool_result");
+    assert!(
+        matches!(err, crate::error::LiterLlmError::BadRequest { status: 400, .. }),
+        "got: {err:?}"
+    );
+    let message = err.to_string();
+    assert!(message.contains("Anthropic"), "got: {message}");
+    assert!(message.contains("input_audio"), "got: {message}");
+}
+
+/// The exact prepared body of a tool result carrying all three parts Anthropic's
+/// `tool_result.content` accepts, built through the typed public API.
+#[test]
+fn transform_request_tool_result_text_image_and_document_parts_map_to_exact_blocks() {
+    use crate::types::{ContentPart, DocumentContent, Message, ToolMessage, UserContent};
+
+    let messages = vec![Message::Tool(ToolMessage {
+        content: UserContent::Parts(vec![
+            ContentPart::text("Chart and source:"),
+            ContentPart::image_data_url("data:image/png;base64,abc123"),
+            ContentPart::Document {
+                document: DocumentContent {
+                    data: "JVBERi0xLjQ=".into(),
+                    media_type: "application/pdf".into(),
+                },
+                cache_control: None,
+            },
+        ]),
+        tool_call_id: "call_mix".into(),
+        name: None,
+        is_error: None,
+    })];
+    let messages = serde_json::to_value(&messages).expect("messages must serialise");
+    let mut body = json!({"model": "claude-3-5-sonnet-20241022", "messages": messages});
+
+    provider()
+        .transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(
+        body["messages"][0],
+        json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "call_mix",
+                "content": [
+                    {"type": "text", "text": "Chart and source:"},
+                    {"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "abc123"
+                    }},
+                    {"type": "document", "source": {
+                        "type": "base64",
+                        "media_type": "application/pdf",
+                        "data": "JVBERi0xLjQ="
+                    }}
+                ]
+            }]
+        })
+    );
 }
 
 #[test]
@@ -340,7 +426,7 @@ fn transform_response_thinking_only_yields_null_content() {
 }
 
 #[test]
-fn transform_response_server_tool_use_treated_as_tool_call() {
+fn transform_response_server_tool_use_is_not_a_tool_call() {
     let mut body = json!({
         "id": "msg_srv",
         "type": "message",
@@ -358,12 +444,9 @@ fn transform_response_server_tool_use_treated_as_tool_call() {
     provider()
         .transform_response(&mut body)
         .expect("transform_response should not fail");
-    let tool_calls = body["choices"][0]["message"]["tool_calls"]
-        .as_array()
-        .expect("tool_calls should be an array");
-    assert_eq!(tool_calls.len(), 1);
-    assert_eq!(tool_calls[0]["id"], "srvtool_01");
-    assert_eq!(tool_calls[0]["function"]["name"], "web_search");
+    let message = &body["choices"][0]["message"];
+    assert!(message.get("tool_calls").is_none(), "got: {message}");
+    assert_eq!(message["server_tool_blocks"][0]["block"]["id"], "srvtool_01");
 }
 
 #[test]
@@ -774,43 +857,33 @@ fn transform_request_reasoning_effort_and_native_structured_output_share_output_
 }
 
 #[test]
-fn dynamic_headers_thinking_beta() {
+fn dynamic_headers_no_betas_for_generally_available_features() {
     let body = json!({
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": ""}},
+                {"type": "text", "text": "Summarize this", "cache_control": {"type": "ephemeral"}}
+            ]
+        }],
         "thinking": {"type": "enabled", "budget_tokens": 4096},
-        "messages": [{"role": "user", "content": "Hi"}]
+        "tools": [{"type": "web_search_20250305", "name": "web_search"}]
     });
     let headers = provider().dynamic_headers(&body);
-    assert_eq!(headers.len(), 1);
-    assert_eq!(headers[0].0, "anthropic-beta");
-    assert!(headers[0].1.contains("thinking-2025-04-14"));
-}
-
-#[test]
-fn dynamic_headers_web_search_beta() {
-    let body = json!({
-        "tools": [{"type": "web_search_20250305", "name": "web_search"}],
-        "messages": [{"role": "user", "content": "Search for Rust"}]
-    });
-    let headers = provider().dynamic_headers(&body);
-    assert_eq!(headers.len(), 1);
-    assert!(headers[0].1.contains("web-search-2025-03-05"));
+    assert!(headers.is_empty(), "{headers:?}");
 }
 
 #[test]
 fn dynamic_headers_multiple_betas_combined() {
     let body = json!({
-        "thinking": {"type": "enabled", "budget_tokens": 4096},
         "tools": [
-            {"type": "computer_use_20250124", "display_width_px": 1024, "display_height_px": 768},
-            {"type": "web_search_20250305", "name": "web_search"}
+            {"type": "computer_20250124", "display_width_px": 1024, "display_height_px": 768},
+            {"type": "code_execution_20250522"}
         ]
     });
     let headers = provider().dynamic_headers(&body);
     assert_eq!(headers.len(), 1);
-    let beta_value = &headers[0].1;
-    assert!(beta_value.contains("thinking-2025-04-14"));
-    assert!(beta_value.contains("computer-use-2025-01-24"));
-    assert!(beta_value.contains("web-search-2025-03-05"));
+    assert_eq!(headers[0].1, "computer-use-2025-01-24,code-execution-2025-05-22");
 }
 
 #[test]
@@ -1216,9 +1289,33 @@ fn transform_response_citation_blocks_skipped() {
 #[test]
 fn is_hosted_tool_type_recognizes_all_types() {
     assert!(is_hosted_tool_type("computer_20241022"));
-    assert!(is_hosted_tool_type("computer_use_20250124"));
+    assert!(is_hosted_tool_type("computer_20250124"));
     assert!(is_hosted_tool_type("web_search_20250305"));
     assert!(is_hosted_tool_type("code_execution_20250522"));
     assert!(!is_hosted_tool_type("function"));
     assert!(!is_hosted_tool_type("custom_tool"));
+}
+
+/// Anthropic's `input_schema` takes JSON Schema, so the adapter leaves it alone: `$defs`,
+/// `$ref`, `const`, `oneOf`, the nullable type array and `format` all reach the wire.
+#[test]
+fn transform_request_keeps_json_schema_tool_parameters() {
+    let schema = crate::provider::tool_schema::representative_schema();
+    let model = "claude-3-5-sonnet-20241022";
+    let mut body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "lookup", "strict": true, "parameters": schema}
+        }]
+    });
+
+    crate::provider::tool_schema::adapt_for_provider(&provider(), &mut body, model)
+        .expect("Anthropic takes JSON Schema");
+    provider()
+        .transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    assert_eq!(body["tools"][0]["input_schema"], schema);
 }

@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use serde_json::{Map, Value, json};
 
 use crate::error::{LiterLlmError, Result};
-use crate::provider::{Provider, StreamFormat, unix_timestamp_secs};
+use crate::provider::{Endpoint, NO_OPENAI_COMPAT_ROUTE, Provider, StreamFormat, unix_timestamp_secs};
 use crate::types::ChatCompletionChunk;
 
 const DEFAULT_BASE_URL: &str = "http://localhost:11434";
@@ -69,6 +69,11 @@ impl Provider for OllamaProvider {
         "ollama"
     }
 
+    /// Ollama's native API has no OpenAI batch, files or responses route.
+    fn unrouted_endpoints(&self) -> &[Endpoint] {
+        NO_OPENAI_COMPAT_ROUTE
+    }
+
     fn base_url(&self) -> &str {
         &self.base_url
     }
@@ -130,6 +135,7 @@ impl Provider for OllamaProvider {
             return Err(LiterLlmError::ServerError {
                 message: message.to_owned(),
                 status: 500,
+                upstream: None,
             });
         }
         if body.get("models").is_some() {
@@ -152,7 +158,11 @@ impl Provider for OllamaProvider {
         })?;
         if let Some(error) = line.get("error") {
             let message = error.as_str().map_or_else(|| error.to_string(), str::to_owned);
-            return Err(LiterLlmError::ServerError { message, status: 500 });
+            return Err(LiterLlmError::ServerError {
+                message,
+                status: 500,
+                upstream: None,
+            });
         }
         let done = line.get("done").and_then(Value::as_bool).unwrap_or(false);
         let message = line.get("message").unwrap_or(&Value::Null);
@@ -245,6 +255,7 @@ fn bad_request(message: impl Into<String>) -> LiterLlmError {
     LiterLlmError::BadRequest {
         message: message.into(),
         status: 400,
+        upstream: None,
     }
 }
 

@@ -712,7 +712,7 @@ fn should_preserve_reported_model_when_gemini_blocks_prompt() {
     assert_eq!(body["usage"]["prompt_tokens"], 337);
 }
 
-fn function_call_candidate(finish_reason: &str) -> serde_json::Value {
+pub(super) fn function_call_candidate(finish_reason: &str) -> serde_json::Value {
     json!({
         "candidates": [{
             "content": {

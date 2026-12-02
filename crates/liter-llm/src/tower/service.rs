@@ -72,18 +72,42 @@ where
 
     fn call(&mut self, req: LlmRequest) -> Self::Future {
         let client = Arc::clone(&self.inner);
+        // ~keep The key lives in the request's own slot for IdempotencyLayer, so re-attach
+        // ~keep it to the options the client sends as a header.
+        let options = match req.idempotency_key.clone() {
+            Some(key) => req.options().cloned().unwrap_or_default().with_idempotency_key(key),
+            None => req.options().cloned().unwrap_or_default(),
+        };
         Box::pin(async move {
+            // ~keep The budget layer can reject admission but let a cache answer first; this is
+            // ~keep the provider boundary, so refuse a denied call before invoking the client.
+            if let Some(super::budget::BudgetVerdict::Reject { reason, dimension }) = super::budget::budget_denial() {
+                return Err(super::budget::rejection_error(&reason, &dimension));
+            }
+            super::budget::mark_attempt_dispatched();
             match req.kind {
-                LlmRequestKind::Chat(r) => {
+                LlmRequestKind::Chat(r) if options.is_empty() => {
                     let resp = client.chat(r).await?;
                     Ok(LlmResponse::Chat(resp))
                 }
-                LlmRequestKind::ChatStream(r) => {
+                LlmRequestKind::Chat(r) => {
+                    let resp = client.chat_with(r, options).await?;
+                    Ok(LlmResponse::Chat(resp))
+                }
+                LlmRequestKind::ChatStream(r) if options.is_empty() => {
                     let stream = client.chat_stream(r).await?;
                     Ok(LlmResponse::ChatStream(stream))
                 }
-                LlmRequestKind::Embed(r) => {
+                LlmRequestKind::ChatStream(r) => {
+                    let stream = client.chat_stream_with(r, options).await?;
+                    Ok(LlmResponse::ChatStream(stream))
+                }
+                LlmRequestKind::Embed(r) if options.is_empty() => {
                     let resp = client.embed(r).await?;
+                    Ok(LlmResponse::Embed(resp))
+                }
+                LlmRequestKind::Embed(r) => {
+                    let resp = client.embed_with(r, options).await?;
                     Ok(LlmResponse::Embed(resp))
                 }
                 LlmRequestKind::ListModels => {

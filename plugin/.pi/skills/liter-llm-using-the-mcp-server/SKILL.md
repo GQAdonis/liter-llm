@@ -5,8 +5,8 @@ name: liter-llm-using-the-mcp-server
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:6925dd58f9790a1cc57f093167cf3b430886393ff3792d28003f15269b5546a2
-Source-Hash: blake3:9b218e20701c9606ae4a1a4a7e4d1d6fd683a9d8f706fd47515ef28cd6ea07c7
+Content-Hash: blake3:ab92ebe15765009393b64fd82ddade8fef15a699d925fda1449dc8685db371d6
+Source-Hash: blake3:1d13596a9423e4b9d7275b656852a3ec55becf932ea6489140c09e4ee9471c92
 Schema-Version: v1
 -->
 
@@ -27,10 +27,11 @@ the runtime supports MCP.
 
 The plugin auto-registers the server. Its command is the bundled launcher
 `scripts/mcp-launch.sh`, which execs `liter-llm mcp --transport stdio`. On first
-run the launcher resolves a `liter-llm` binary: it reuses one on `PATH`, then
-tries `npx`/`uvx`, then Homebrew, then downloads a prebuilt
-from the tool's latest GitHub release. Override with
-`LITER_LLM_LAUNCHER=auto|npx|uvx|brew|download`.
+run the launcher resolves a `liter-llm` binary: it reuses one cached in the plugin's
+`bin/` or on `PATH`, provided it is at least the release this plugin ships with, then
+runs that exact release through `npx @xberg-io/liter-llm-cli@<version>`, then downloads it
+from GitHub and checks it against the release checksums. Homebrew is used only when forced.
+Override with `LITER_LLM_LAUNCHER=auto|npx|brew|download`.
 
 To run it manually:
 

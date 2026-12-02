@@ -1,14 +1,18 @@
 use std::borrow::Cow;
 
 use crate::error::{LiterLlmError, Result};
-use crate::provider::{Provider, StreamFormat};
+use crate::provider::{Endpoint, NO_OPENAI_COMPAT_ROUTE, Provider, StreamFormat};
 
+mod cache;
+mod content;
 mod embed;
 mod request;
 mod rerank;
 mod response;
 mod stream;
 
+use cache::CachePoints;
+use content::{convert_content_to_bedrock_blocks, convert_tool_result_content_to_bedrock_blocks};
 use embed::{transform_bedrock_embed_request, transform_bedrock_embed_response};
 pub(crate) use stream::{exception_error, parse_bedrock_stream_event};
 
@@ -22,74 +26,6 @@ fn reasoning_effort_to_budget_tokens(effort: &str) -> u64 {
         "medium" => 4096,
         "high" => 16384,
         _ => 4096,
-    }
-}
-
-/// Extract a document format from a MIME type string.
-///
-/// E.g. `"application/pdf"` → `"pdf"`, `"text/csv"` → `"csv"`.
-fn format_from_media_type(media_type: &str) -> &str {
-    media_type.split('/').nth(1).unwrap_or("pdf")
-}
-
-/// Convert OpenAI-format message content (plain string or content-part array) to
-/// Bedrock Converse content blocks (`text` / `image` / `document`).
-///
-/// Shared by both user messages and tool results: Converse's `toolResult.content`
-/// accepts the same block shapes as a user turn's `content`, so this is reused
-/// rather than duplicated for the `"tool"` role. ~keep
-fn convert_content_to_bedrock_blocks(content: Option<&serde_json::Value>) -> Vec<serde_json::Value> {
-    use serde_json::json;
-
-    if let Some(text) = content.and_then(|c| c.as_str()) {
-        vec![json!({"text": text})]
-    } else if let Some(array) = content.and_then(|c| c.as_array()) {
-        array
-            .iter()
-            .filter_map(|part| {
-                let part_type = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                match part_type {
-                    "text" => {
-                        let text = part.get("text").and_then(|t| t.as_str()).unwrap_or("");
-                        Some(json!({"text": text}))
-                    }
-                    "image_url" => {
-                        let url = part.pointer("/image_url/url").and_then(|u| u.as_str()).unwrap_or("");
-                        if let Some(data_part) = url.strip_prefix("data:") {
-                            let mut iter = data_part.splitn(2, ';');
-                            let media_type = iter.next().unwrap_or("image/jpeg");
-                            let b64 = iter.next().and_then(|s| s.strip_prefix("base64,")).unwrap_or("");
-                            Some(json!({
-                                "image": {
-                                    "format": media_type.split('/').nth(1).unwrap_or("jpeg"),
-                                    "source": {"bytes": b64}
-                                }
-                            }))
-                        } else {
-                            Some(json!({"text": url}))
-                        }
-                    }
-                    "document" => {
-                        let data = part.pointer("/document/data").and_then(|d| d.as_str()).unwrap_or("");
-                        let media_type = part
-                            .pointer("/document/media_type")
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("application/pdf");
-                        let format = format_from_media_type(media_type);
-                        Some(json!({
-                            "document": {
-                                "name": "doc",
-                                "format": format,
-                                "source": {"bytes": data}
-                            }
-                        }))
-                    }
-                    _ => None,
-                }
-            })
-            .collect()
-    } else {
-        vec![json!({"text": ""})]
     }
 }
 
@@ -389,6 +325,11 @@ impl Provider for BedrockProvider {
         "bedrock"
     }
 
+    /// Bedrock's native API has no OpenAI batch, files or responses route.
+    fn unrouted_endpoints(&self) -> &[Endpoint] {
+        NO_OPENAI_COMPAT_ROUTE
+    }
+
     /// Base URL for the Bedrock runtime service.
     ///
     /// When a `base_url` override is set in [`ClientConfig`] (as in tests),
@@ -445,6 +386,7 @@ impl Provider for BedrockProvider {
                               Enable it, or set a Bedrock API key in AWS_BEARER_TOKEN_BEDROCK."
                         .into(),
                     status: 401,
+                    upstream: None,
                 });
             }
         }
@@ -473,6 +415,7 @@ impl Provider for BedrockProvider {
                               environment."
                         .into(),
                     status: 401,
+                    upstream: None,
                 });
             }
         }
@@ -482,6 +425,20 @@ impl Provider for BedrockProvider {
     /// Bedrock uses AWS EventStream binary framing, not SSE.
     fn stream_format(&self) -> StreamFormat {
         StreamFormat::AwsEventStream
+    }
+
+    /// Bedrock's event type selects the parse: a delta carries text, a stop ends the reply.
+    fn parse_eventstream_event(
+        &self,
+        event_type: &str,
+        payload: &str,
+    ) -> Result<Option<crate::types::ChatCompletionChunk>> {
+        crate::provider::bedrock::parse_bedrock_stream_event(event_type, payload)
+    }
+
+    /// Bedrock numbers tool calls by content block, so the reader renumbers them.
+    fn numbers_eventstream_tool_calls_by_block(&self) -> bool {
+        true
     }
 
     /// Build the full URL for a Bedrock Converse API request.
@@ -536,6 +493,11 @@ impl Provider for BedrockProvider {
     /// Key differences from the OpenAI format:
     /// - System messages are extracted to a top-level `system` array.
     /// - Messages use `content` arrays with typed blocks (`text`, `toolUse`, `toolResult`).
+    /// - A tool result forwards text, image and document parts as `toolResult.content`
+    ///   blocks, with an image or document sent as inline base64 bytes. A remote image
+    ///   URL and an audio part are rejected with a `BadRequest` naming the part, and a
+    ///   result with no blocks gets one empty text block because Converse rejects an
+    ///   empty `content` array.
     /// - Generation parameters live in `inferenceConfig`.
     /// - Tools are described in `toolConfig.tools[].toolSpec`.
     /// - `temperature` and `top_p` outside Bedrock's documented `[0.0, 1.0]` range are
@@ -550,6 +512,17 @@ impl Provider for BedrockProvider {
     /// `input`/`messages` discriminator used by [`super::vertex`].
     fn accepts_thinking_blocks(&self) -> bool {
         true
+    }
+
+    fn accepts_tool_result_error(&self) -> bool {
+        true
+    }
+
+    /// Converse reads `cache_control` into `cachePoint` blocks, but only for the model
+    /// families AWS documents for explicit prompt caching. The client drops typed
+    /// markers for every other model so a body bound for Titan or Llama stays clean.
+    fn accepts_cache_control_for(&self, model: &str) -> bool {
+        CachePoints::for_model(model).enabled
     }
 
     fn transform_request(&self, body: &mut serde_json::Value) -> Result<()> {
@@ -714,6 +687,7 @@ impl Provider for BedrockProvider {
                     Err(LiterLlmError::Authentication {
                         message: "resolved AWS credentials require the `bedrock` feature to sign requests".into(),
                         status: 401,
+                        upstream: None,
                     })
                 }
             }
@@ -736,6 +710,7 @@ fn validate_resolved_credential(credential: &crate::auth::Credential) -> Result<
         return Err(LiterLlmError::Authentication {
             message: "resolved Bedrock credentials require a non-blank bearer token or access-key pair".into(),
             status: 401,
+            upstream: None,
         });
     }
     Ok(())
@@ -847,6 +822,7 @@ fn sigv4_sign(
                       the AWS_ACCESS_KEY_ID environment variable"
                 .into(),
             status: 400,
+            upstream: None,
         })?;
     let secret_key = credentials
         .resolve(credentials.secret_access_key, "AWS_SECRET_ACCESS_KEY")
@@ -855,6 +831,7 @@ fn sigv4_sign(
                       the AWS_SECRET_ACCESS_KEY environment variable"
                 .into(),
             status: 400,
+            upstream: None,
         })?;
     let session_token = credentials.resolve(credentials.session_token, "AWS_SESSION_TOKEN");
 
@@ -875,6 +852,7 @@ fn sigv4_sign(
         .map_err(|e| LiterLlmError::BadRequest {
             message: format!("failed to build SigV4 signing params: {e}"),
             status: 400,
+            upstream: None,
         })?;
 
     let signable = SignableRequest::new(
@@ -886,11 +864,13 @@ fn sigv4_sign(
     .map_err(|e| LiterLlmError::BadRequest {
         message: format!("failed to create signable request: {e}"),
         status: 400,
+        upstream: None,
     })?;
 
     let signing_output = sign(signable, &params.into()).map_err(|e| LiterLlmError::BadRequest {
         message: format!("SigV4 signing failed: {e}"),
         status: 400,
+        upstream: None,
     })?;
 
     let instructions = signing_output.output();

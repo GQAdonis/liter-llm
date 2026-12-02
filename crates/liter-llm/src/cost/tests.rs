@@ -11,6 +11,33 @@
 
 use super::*;
 
+use crate::types::{PromptTokensDetails, Usage};
+
+/// The fixed usage shared in shape and values with the tower cost-path tests:
+/// 300 cached and 100 cache-write tokens out of a 1,000-token prompt.
+fn cache_priced_usage() -> Usage {
+    Usage {
+        prompt_tokens: 1_000,
+        completion_tokens: 200,
+        total_tokens: 1_200,
+        prompt_tokens_details: Some(PromptTokensDetails {
+            cached_tokens: 300,
+            cache_creation_tokens: 100,
+            audio_tokens: 0,
+        }),
+        completion_tokens_details: None,
+    }
+}
+
+/// Model of the pinned test catalog with distinct cache-read and cache-write
+/// rates.
+const CACHE_PRICED_MODEL: &str = "claude-haiku-4-5";
+
+/// USD cost of [`cache_priced_usage`] from the fixture catalog rates: 600
+/// uncached × $1e-6 + 300 cached × $1e-7 + 100 cache-write × $1.25e-6 + 200
+/// output × $5e-6.
+const CACHE_PRICED_USAGE_COST: f64 = 0.001_755;
+
 fn without_resolution_metadata(mut info: ModelInfo) -> ModelInfo {
     info.matched_key.clear();
     info.exact = false;
@@ -157,6 +184,190 @@ fn completion_cost_with_cache_uses_registry_cache_pricing_when_available() {
 #[test]
 fn completion_cost_with_cache_unknown_model_returns_none() {
     assert!(completion_cost_with_cache("unknown-model-xyz", 100, 10, 50).is_none());
+}
+
+/// The single expected cost that every tower layer must compute for the shared
+/// fixed usage. A layer left on `completion_cost`/`completion_cost_with_cache`
+/// drops the cache-write surcharge and lands below this value.
+#[test]
+fn usage_cost_prices_cache_reads_and_cache_writes() {
+    let actual = usage_cost(CACHE_PRICED_MODEL, &cache_priced_usage()).expect("fixture model must be priceable");
+    assert!(
+        (actual - CACHE_PRICED_USAGE_COST).abs() < 1e-12,
+        "expected {}, got {actual}",
+        CACHE_PRICED_USAGE_COST
+    );
+}
+
+#[test]
+fn usage_cost_without_prompt_details_matches_completion_cost() {
+    let usage = Usage {
+        prompt_tokens: 1_000,
+        completion_tokens: 50,
+        total_tokens: 1_050,
+        prompt_tokens_details: None,
+        completion_tokens_details: None,
+    };
+    let from_usage = usage_cost(CACHE_PRICED_MODEL, &usage).expect("fixture model must be priceable");
+    let plain = completion_cost(CACHE_PRICED_MODEL, 1_000, 50).expect("fixture model must be priceable");
+    assert!((from_usage - plain).abs() < 1e-12, "expected {plain}, got {from_usage}");
+}
+
+#[test]
+fn usage_cost_unknown_model_returns_none() {
+    assert!(usage_cost("unknown-model-xyz", &cache_priced_usage()).is_none());
+}
+
+/// A [`PricingSource`] that prices exactly one model at fixed rates and
+/// returns `None` for every other name.
+struct FixedPricingSource {
+    model: &'static str,
+    pricing: ModelPricing,
+}
+
+impl PricingSource for FixedPricingSource {
+    fn price(&self, model: &str) -> Option<ModelPricing> {
+        (model == self.model).then(|| self.pricing.clone())
+    }
+}
+
+fn flat_usage(prompt_tokens: u64, completion_tokens: u64) -> Usage {
+    Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens + completion_tokens,
+        prompt_tokens_details: None,
+        completion_tokens_details: None,
+    }
+}
+
+#[test]
+fn pricing_source_overrides_catalog_rates_for_the_same_model() {
+    let source = FixedPricingSource {
+        model: "gpt-4o-mini",
+        pricing: ModelPricing {
+            input_cost_per_token: 1e-3,
+            output_cost_per_token: 2e-3,
+            ..Default::default()
+        },
+    };
+    let usage = flat_usage(100, 50);
+
+    let from_source =
+        usage_cost_with_source(Some(&source), "gpt-4o-mini", &usage).expect("the caller source prices gpt-4o-mini");
+    let from_catalog = usage_cost("gpt-4o-mini", &usage).expect("gpt-4o-mini is in the catalog");
+
+    assert!((from_source - 0.2).abs() < 1e-12, "expected 0.2, got {from_source}");
+    assert!(
+        from_source > from_catalog,
+        "caller rates ({from_source}) must override catalog rates ({from_catalog})"
+    );
+}
+
+#[test]
+fn pricing_source_prices_a_model_missing_from_the_catalog() {
+    let source = FixedPricingSource {
+        model: "internal-model",
+        pricing: ModelPricing {
+            input_cost_per_token: 1e-3,
+            output_cost_per_token: 2e-3,
+            ..Default::default()
+        },
+    };
+    let usage = flat_usage(100, 50);
+
+    assert!(
+        usage_cost("internal-model", &usage).is_none(),
+        "the catalog must not price this model"
+    );
+    let from_source = usage_cost_with_source(Some(&source), "internal-model", &usage)
+        .expect("the caller source prices internal-model");
+    assert!((from_source - 0.2).abs() < 1e-12, "expected 0.2, got {from_source}");
+}
+
+#[test]
+fn two_pricing_sources_compute_different_costs_for_the_same_usage() {
+    let discounted = FixedPricingSource {
+        model: "internal-model",
+        pricing: ModelPricing {
+            input_cost_per_token: 1e-6,
+            output_cost_per_token: 2e-6,
+            ..Default::default()
+        },
+    };
+    let listed = FixedPricingSource {
+        model: "internal-model",
+        pricing: ModelPricing {
+            input_cost_per_token: 1e-3,
+            output_cost_per_token: 2e-3,
+            ..Default::default()
+        },
+    };
+    let usage = flat_usage(100, 50);
+
+    let discounted_cost = usage_cost_with_source(Some(&discounted), "internal-model", &usage)
+        .expect("discounted source prices the model");
+    let listed_cost =
+        usage_cost_with_source(Some(&listed), "internal-model", &usage).expect("listed source prices the model");
+
+    assert!(
+        (discounted_cost - 0.0002).abs() < 1e-12,
+        "expected 0.0002, got {discounted_cost}"
+    );
+    assert!((listed_cost - 0.2).abs() < 1e-12, "expected 0.2, got {listed_cost}");
+    assert!(
+        discounted_cost < listed_cost,
+        "per-client sources must price the same usage differently"
+    );
+}
+
+#[test]
+fn pricing_source_none_falls_back_to_the_catalog() {
+    let source = FixedPricingSource {
+        model: "internal-model",
+        pricing: ModelPricing {
+            input_cost_per_token: 1e-3,
+            output_cost_per_token: 2e-3,
+            ..Default::default()
+        },
+    };
+
+    let from_source = usage_cost_with_source(Some(&source), CACHE_PRICED_MODEL, &cache_priced_usage())
+        .expect("a source returning None must fall back to the catalog");
+    let from_catalog = usage_cost(CACHE_PRICED_MODEL, &cache_priced_usage()).expect("fixture model must be priceable");
+    assert!(
+        (from_source - from_catalog).abs() < 1e-12,
+        "expected {from_catalog}, got {from_source}"
+    );
+}
+
+#[test]
+fn no_pricing_source_matches_catalog_results() {
+    let from_none = usage_cost_with_source(None, CACHE_PRICED_MODEL, &cache_priced_usage())
+        .expect("fixture model must be priceable");
+    let from_catalog = usage_cost(CACHE_PRICED_MODEL, &cache_priced_usage()).expect("fixture model must be priceable");
+    assert!(
+        (from_none - from_catalog).abs() < 1e-12,
+        "expected {from_catalog}, got {from_none}"
+    );
+}
+
+#[test]
+fn pricing_source_unknown_cost_reports_none_instead_of_falling_back() {
+    let source = FixedPricingSource {
+        model: "internal-model",
+        pricing: ModelPricing {
+            price_known: Some(false),
+            input_cost_per_token: 1e-3,
+            output_cost_per_token: 2e-3,
+            ..Default::default()
+        },
+    };
+
+    assert!(
+        usage_cost_with_source(Some(&source), "internal-model", &flat_usage(100, 50)).is_none(),
+        "a source row with price_known = false must follow the unknown-cost policy"
+    );
 }
 
 #[test]

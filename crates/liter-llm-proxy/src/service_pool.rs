@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,17 +15,34 @@ use liter_llm::observability::{MultiUsageSink, UsageSinkErased};
 use liter_llm::tenant::TenantId;
 use liter_llm::tower::types::{LlmRequest, LlmRequestKind, LlmResponse};
 use liter_llm::tower::{
-    BudgetConfig, BudgetDimension, BudgetLayer, BudgetLedger, BudgetLedgerLayer, BudgetState, BudgetVerdict,
-    CacheConfig, CacheLayer, CooldownLayer, CostCheckContext, CostTrackingLayer, EmbeddingSimilarityClassifier,
-    Enforcement, GuardrailLayer, HealthCheckLayer, HooksLayer, IntentPrototype, KeywordClassifier, LlmService,
-    ModelRateLimitLayer, RateLimitConfig, RouteClassifier, Router, RoutingStrategy, TracingLayer, Weight,
+    BudgetConfig, BudgetDimension, BudgetLayer, BudgetLedger, BudgetLedgerLayer, BudgetSnapshot, BudgetState,
+    BudgetVerdict, CacheConfig, CacheLayer, CacheStateLayer, CooldownLayer, CostCheckContext, CostRecordContext,
+    CostTrackingLayer, EmbeddingSimilarityClassifier, Enforcement, GuardrailLayer, HealthCheckLayer, HooksLayer,
+    IntentPrototype, KeywordClassifier, LlmService, ModelRateLimitLayer, RateLimitConfig, RateLimitStore, Reservation,
+    RouteClassifier, Router, RoutingStrategy, TracingLayer, Weight,
 };
+use liter_llm::types::Usage;
 
+use crate::auth::KeyContext;
 use crate::config::{ClassifierConfig, KeywordRuleConfig, ModelEntry, ProxyConfig, RoutingConfig, VirtualKeyConfig};
 use crate::error::ProxyError;
-use crate::tenant_limit::{KeyLimitLayer, PerKeyBudgetLedger, build_key_limits};
+use crate::tenant_limit::{
+    CALENDAR_MONTH_APPROXIMATION, KeyLimitLayer, KeyLimits, PerKeyBudgetLedger, build_key_limits,
+};
 
-type Bcs = tower::util::BoxCloneService<LlmRequest, LlmResponse, LiterLlmError>;
+pub(crate) type Bcs = tower::util::BoxCloneService<LlmRequest, LlmResponse, LiterLlmError>;
+
+/// A type-erased Tower layer applied to one model's assembled stack.
+///
+/// Stored as a closure because [`tower::Layer::layer`] consumes the wrapped
+/// service by value and a trait object cannot express that. Built by
+/// [`crate::ProxyServer::with_layer`] and
+/// [`crate::ProxyServer::with_layer_for`].
+pub(crate) type LayerHook = Box<dyn Fn(Bcs) -> Bcs + Send + Sync>;
+
+/// A type-erased replacement for [`build_client`], used by
+/// [`crate::ProxyServer::with_service_factory`].
+pub(crate) type ClientFactory = dyn Fn(&ModelEntry, &ProxyConfig) -> Result<DefaultClient, String> + Send + Sync;
 
 /// Thread-safe wrapper around `BoxCloneService`.
 ///
@@ -49,6 +68,111 @@ impl SyncBoxService {
     }
 }
 
+/// Caller-supplied state shared by every model's Tower stack.
+///
+/// The default has no supplied ledger or store and a 30-day in-memory budget
+/// window, which reproduces the single-replica proxy exactly. Use the `with_*`
+/// methods to share per-key state between replicas or to change the default
+/// ledger's window.
+#[derive(Clone)]
+pub struct ServicePoolOptions {
+    budget_ledger: Option<Arc<dyn BudgetLedger>>,
+    rate_limit_store: Option<Arc<dyn RateLimitStore>>,
+    budget_window: Duration,
+}
+
+impl Default for ServicePoolOptions {
+    fn default() -> Self {
+        Self {
+            budget_ledger: None,
+            rate_limit_store: None,
+            budget_window: CALENDAR_MONTH_APPROXIMATION,
+        }
+    }
+}
+
+impl ServicePoolOptions {
+    /// Use `ledger` for per-virtual-key spend instead of the in-memory
+    /// [`PerKeyBudgetLedger`].
+    ///
+    /// The supplied ledger owns its limits and window: `[[keys]].budget_limit`
+    /// and config reloads do not configure it. It still receives every
+    /// reserve/settle for proxy traffic carrying a tenant id.
+    #[must_use]
+    pub fn with_budget_ledger(mut self, ledger: Arc<dyn BudgetLedger>) -> Self {
+        self.budget_ledger = Some(ledger);
+        self
+    }
+
+    /// Count per-virtual-key rpm/tpm in `store` instead of each replica's
+    /// in-process `DashMap`.
+    ///
+    /// Hot-reloaded `[[keys]]` limits are passed to the store on every
+    /// acquire, so they apply without rebuilding the layer.
+    #[must_use]
+    pub fn with_rate_limit_store(mut self, store: Arc<dyn RateLimitStore>) -> Self {
+        self.rate_limit_store = Some(store);
+        self
+    }
+
+    /// Sliding window for the default in-memory per-key ledger.
+    ///
+    /// Ignored when [`ServicePoolOptions::with_budget_ledger`] supplies a
+    /// ledger. Defaults to 30 days (a calendar-month approximation).
+    #[must_use]
+    pub fn with_budget_window(mut self, window: Duration) -> Self {
+        self.budget_window = window;
+        self
+    }
+}
+
+/// Adapter so `BudgetLedgerLayer`, whose `L` is `Sized`, can wrap a
+/// caller-supplied `Arc<dyn BudgetLedger>`.
+///
+/// Every method forwards to the trait object. Forwarding `reserve`, `settle`
+/// and `release` matters: their defaults only re-implement the best-effort
+/// `check`/`record` pair, so a custom ledger's atomic holds would be lost.
+struct ErasedBudgetLedger(Arc<dyn BudgetLedger>);
+
+impl BudgetLedger for ErasedBudgetLedger {
+    fn record<'a>(&'a self, ctx: &'a CostRecordContext<'a>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.0.record(ctx)
+    }
+
+    fn check<'a>(&'a self, ctx: &'a CostCheckContext<'a>) -> Pin<Box<dyn Future<Output = BudgetVerdict> + Send + 'a>> {
+        self.0.check(ctx)
+    }
+
+    fn snapshot(&self) -> BudgetSnapshot {
+        self.0.snapshot()
+    }
+
+    fn reserved_usd(&self, ctx: &CostCheckContext<'_>) -> f64 {
+        self.0.reserved_usd(ctx)
+    }
+
+    fn reserve<'a>(
+        &'a self,
+        ctx: &'a CostCheckContext<'a>,
+        estimate_usd: f64,
+    ) -> Pin<Box<dyn Future<Output = Reservation> + Send + 'a>> {
+        self.0.reserve(ctx, estimate_usd)
+    }
+
+    fn settle<'a>(
+        &'a self,
+        reservation: Reservation,
+        actual_usd: Option<f64>,
+        usage: Option<Usage>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.0.settle(reservation, actual_usd, usage)
+    }
+
+    fn release<'a>(&'a self, reservation: Reservation) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.0.release(reservation)
+    }
+}
+
 /// A pool of Tower service stacks, one per configured model name.
 ///
 /// Each model name maps to a type-erased `BoxCloneService` with the full
@@ -67,9 +191,23 @@ pub struct ServicePool {
     /// updated limits into every model's Tower stack (see
     /// [`ServicePool::update_key_limits`]) without rebuilding the pool.
     key_limit_layer: Arc<KeyLimitLayer>,
-    /// Shared per-key calendar-month budget ledger, retained for the same
-    /// reason as `key_limit_layer`.
-    budget_ledger: Arc<PerKeyBudgetLedger>,
+    /// Shared per-key budget ledger (default in-memory or caller-supplied),
+    /// retained so the realtime pre-flight gate reads the same state the
+    /// unary Tower stack charges.
+    budget_ledger: Arc<dyn BudgetLedger>,
+    /// The concrete default ledger, present only when the caller did not
+    /// supply one, so a config reload can push updated `[[keys]]` caps into
+    /// it. A caller-supplied ledger owns its own limits.
+    default_budget_ledger: Option<Arc<PerKeyBudgetLedger>>,
+    /// Shared `[budget]` accumulator (global and per-model spend), retained so
+    /// every model group's `BudgetLayer` charges the same counters instead of
+    /// each getting its own `BudgetState` and multiplying `global_limit` by the
+    /// number of groups.
+    ///
+    /// ~keep The configured limits are baked into each `BudgetLayer` at startup,
+    /// ~keep so a config reload only swaps `ProxyConfig`: changing `[budget]`
+    /// ~keep requires a restart (the watcher cannot rewire live layers).
+    budget_state: Arc<BudgetState>,
     /// The guardrail set built from `[[guardrails]]`, layered into every
     /// model's stack above and retained so [`AppState`] can hand the *same*
     /// registry to the realtime WebSocket path.
@@ -102,6 +240,45 @@ impl ServicePool {
     /// guardrail failure is deliberately fatal — see
     /// [`crate::guardrail::build_registry`].
     pub fn from_config(config: &ProxyConfig, usage_sink: Option<Arc<dyn UsageSinkErased>>) -> Result<Self, String> {
+        Self::from_config_with_options(config, usage_sink, ServicePoolOptions::default())
+    }
+
+    /// Build a pool with caller-supplied shared state.
+    ///
+    /// [`ServicePool::from_config`] is this method with
+    /// [`ServicePoolOptions::default`], so the default path is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// The same failures as [`ServicePool::from_config`].
+    pub fn from_config_with_options(
+        config: &ProxyConfig,
+        usage_sink: Option<Arc<dyn UsageSinkErased>>,
+        options: ServicePoolOptions,
+    ) -> Result<Self, String> {
+        Self::from_config_with_hooks(config, usage_sink, &[], None, options)
+    }
+
+    /// Build a pool with embedder-supplied stack hooks.
+    ///
+    /// `layers` is one registration-ordered list: an entry with `None` applies
+    /// to every model group, an entry with `Some(name)` only to the group whose
+    /// name matches. Each hook wraps the assembled stack outside
+    /// `CacheStateLayer` (see [`build_service_stack`]); later entries wrap
+    /// earlier ones, so the last applicable entry is outermost. `client_factory`
+    /// replaces [`build_client`] for every `[[models]]` entry.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ServicePool::from_config`], plus any error the supplied
+    /// `client_factory` returns.
+    pub(crate) fn from_config_with_hooks(
+        config: &ProxyConfig,
+        usage_sink: Option<Arc<dyn UsageSinkErased>>,
+        layers: &[(Option<String>, LayerHook)],
+        client_factory: Option<&ClientFactory>,
+        options: ServicePoolOptions,
+    ) -> Result<Self, String> {
         // ~keep Built first, before any client or routing setup: a rejected guardrail
         // ~keep config must abort startup, and failing here costs nothing to unwind.
         let guardrails = crate::guardrail::build_registry(&config.guardrails)?;
@@ -117,8 +294,51 @@ impl ServicePool {
         // ~keep Both are Arc-wrapped and retained on `ServicePool` (not just the
         // ~keep local `.layer(..)` closures) so a config reload can call
         // ~keep `update_key_limits` afterwards — see that method's docs.
-        let key_limit_layer = Arc::new(KeyLimitLayer::new(build_key_limits(&config.keys)));
-        let budget_ledger = Arc::new(PerKeyBudgetLedger::new(&config.keys));
+        let ServicePoolOptions {
+            budget_ledger,
+            rate_limit_store,
+            budget_window,
+        } = options;
+
+        let key_limit_layer = {
+            let layer = KeyLimitLayer::new(build_key_limits(&config.keys));
+            let layer = match rate_limit_store {
+                Some(store) => layer.with_store(store),
+                None => layer,
+            };
+            Arc::new(layer)
+        };
+        let (budget_ledger, default_budget_ledger): (Arc<dyn BudgetLedger>, Option<Arc<PerKeyBudgetLedger>>) =
+            match budget_ledger {
+                Some(ledger) => (ledger, None),
+                None => {
+                    let default = Arc::new(PerKeyBudgetLedger::new_with_window(&config.keys, budget_window));
+                    (default.clone(), Some(default))
+                }
+            };
+
+        // ~keep One accumulator for the whole pool, created here rather than in
+        // ~keep `build_service_stack`: that runs once per model group, so a state
+        // ~keep built there would cap each group separately and make the effective
+        // ~keep `[budget] global_limit` N times the configured value (issue #522).
+        let budget_state = Arc::new(BudgetState::new());
+
+        // ~keep The default ledger is layered as its concrete type, exactly as
+        // ~keep before a caller-supplied ledger existed; only the custom handle
+        // ~keep needs the trait-object adapter.
+        let stack_budget_ledger = match &default_budget_ledger {
+            Some(default) => BudgetLedgerHandle::Default(Arc::clone(default)),
+            None => BudgetLedgerHandle::Custom(Arc::clone(&budget_ledger)),
+        };
+
+        // ~keep Borrowed, not cloned: the pool owns the instances and this bundle
+        // ~keep hands the exact same handles to every group's stack builder.
+        let shared = SharedStackState {
+            key_limit_layer: &key_limit_layer,
+            budget_ledger: &stack_budget_ledger,
+            budget_state: &budget_state,
+            guardrails: &guardrails,
+        };
 
         // ~keep Built once and cloned per group below: `RoutingStrategy` is global
         // ~keep (see `RoutingConfig` docs), and cloning is cheap (an Arc bump for
@@ -131,20 +351,18 @@ impl ServicePool {
         let mut default_client: Option<Arc<DefaultClient>> = None;
 
         for (name, entries) in &grouped {
-            let (base, client_arc) = build_base_service(entries, config, &routing_strategy)?;
+            let (base, client_arc) = build_base_service(entries, config, &routing_strategy, client_factory)?;
 
             if default_client.is_none() {
                 default_client = Some(Arc::clone(&client_arc));
             }
 
-            let svc = build_service_stack(
-                config,
-                base,
-                usage_sink.clone(),
-                &key_limit_layer,
-                &budget_ledger,
-                &guardrails,
-            );
+            let model_hooks: Vec<&LayerHook> = layers
+                .iter()
+                .filter(|(model, _)| model.as_deref().is_none_or(|target| target == name))
+                .map(|(_, hook)| hook)
+                .collect();
+            let svc = build_service_stack(config, base, usage_sink.clone(), &shared, &model_hooks);
 
             services.insert(name.clone(), SyncBoxService { inner: Mutex::new(svc) });
             clients.insert(name.clone(), client_arc);
@@ -156,6 +374,8 @@ impl ServicePool {
             default_client,
             key_limit_layer,
             budget_ledger,
+            default_budget_ledger,
+            budget_state,
             guardrails,
         })
     }
@@ -184,9 +404,32 @@ impl ServicePool {
     /// Accumulated state survives: the budget ledger swaps only its configured
     /// caps, and the rpm/tpm sliding-window counters are untouched. A reload
     /// therefore cannot be used to reset a tenant's month-to-date spend.
+    ///
+    /// When [`ServicePoolOptions::with_budget_ledger`] supplied a ledger, its
+    /// limits are its own and are not updated here; the rpm/tpm limits still
+    /// reach a supplied rate-limit store on the next acquire.
+    ///
+    /// This covers `[[keys]]` only. `[budget]` limits are baked into each live
+    /// `BudgetLayer` at startup and are not applied on reload — changing
+    /// `[budget]` requires a restart.
     pub fn update_key_limits(&self, keys: &[VirtualKeyConfig]) {
         self.key_limit_layer.update_limits(keys);
-        self.budget_ledger.update_limits(keys);
+        // ~keep A caller-supplied ledger owns its limits, so only the default
+        // ~keep in-memory ledger is reconfigured here.
+        if let Some(ledger) = &self.default_budget_ledger {
+            ledger.update_limits(keys);
+        }
+    }
+
+    /// The single `[budget]` accumulator every model group's `BudgetLayer`
+    /// records spend into.
+    ///
+    /// Returned so callers can read cumulative global/per-model spend (the same
+    /// `Arc` the middleware charges) and so the one-state-per-pool contract is
+    /// testable rather than observable only through rejections.
+    #[must_use]
+    pub fn budget_state(&self) -> Arc<BudgetState> {
+        Arc::clone(&self.budget_state)
     }
 
     /// Clone and return a Tower service stack for the given model name.
@@ -217,6 +460,11 @@ impl ServicePool {
     /// so budget enforcement here is a pre-flight gate against already
     /// recorded spend, not continuous metering of the live session.
     ///
+    /// This variant only knows the tenant, so it enforces configured `[[keys]]`
+    /// limits. Use [`Self::check_realtime_session_start_for_key`] when the
+    /// authenticated [`KeyContext`] is available: it also applies the limits an
+    /// injected `KeyResolver` supplied for the key.
+    ///
     /// # Errors
     ///
     /// Returns [`LiterLlmError::RateLimited`] (converted to a 429 `ProxyError`
@@ -227,16 +475,55 @@ impl ServicePool {
     /// realtime session reports the same error shape as a rejected unary
     /// call.
     pub async fn check_realtime_session_start(&self, tenant_id: &TenantId, model: &str) -> Result<(), ProxyError> {
-        self.key_limit_layer.check_and_reserve(tenant_id)?;
+        self.key_limit_layer.check_and_reserve_shared(tenant_id).await?;
+        self.check_realtime_budget(tenant_id, None, None, model).await
+    }
 
-        let check_ctx = CostCheckContext {
-            model,
-            provider: "openai",
-            tenant_id: Some(tenant_id.as_ref()),
-            user_id: None,
-            api_key_id: None,
-            timestamp: std::time::SystemTime::now(),
+    /// Enforce per-key rpm and budget limits at realtime session establishment
+    /// for an authenticated key, including the limits its resolver supplied.
+    ///
+    /// This is the gate `routes::realtime` calls. It passes the key's
+    /// resolver-supplied rpm/tpm to the same rate-limit store unary traffic
+    /// uses, and its `monthly_budget` and key id to the same budget ledger, so
+    /// a resolver-backed key is held to its own budget instead of bypassing
+    /// enforcement. The API-key dimension is used when the tenant has no
+    /// configured `[[keys]]` budget, matching the unary path.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`Self::check_realtime_session_start`].
+    pub async fn check_realtime_session_start_for_key(
+        &self,
+        key_ctx: &KeyContext,
+        model: &str,
+    ) -> Result<(), ProxyError> {
+        let limits = key_ctx.limits;
+        let request_limits = KeyLimits {
+            rpm: limits.rpm,
+            tpm: limits.tpm,
         };
+        let request_limits = (request_limits.rpm.is_some() || request_limits.tpm.is_some()).then_some(request_limits);
+
+        self.key_limit_layer
+            .check_and_reserve_shared_with_limits(&key_ctx.tenant_id, request_limits)
+            .await?;
+
+        let api_key_id = key_ctx.api_key_id.clone().unwrap_or_else(|| key_ctx.redacted_id());
+        self.check_realtime_budget(&key_ctx.tenant_id, Some(&api_key_id), limits.budget_usd, model)
+            .await
+    }
+
+    /// Pre-flight budget gate shared by both realtime entry points.
+    async fn check_realtime_budget(
+        &self,
+        tenant_id: &TenantId,
+        api_key_id: Option<&str>,
+        budget_limit_usd: Option<f64>,
+        model: &str,
+    ) -> Result<(), ProxyError> {
+        let check_ctx = CostCheckContext::new(model, "openai", std::time::SystemTime::now())
+            .with_identities(Some(tenant_id.as_ref()), None, api_key_id)
+            .with_budget_limit_usd(budget_limit_usd);
 
         if let BudgetVerdict::Reject { reason, dimension } = self.budget_ledger.check(&check_ctx).await {
             let model_field = match &dimension {
@@ -330,9 +617,10 @@ fn build_base_service(
     entries: &[&ModelEntry],
     config: &ProxyConfig,
     routing_strategy: &RoutingStrategy,
+    client_factory: Option<&ClientFactory>,
 ) -> Result<(Bcs, Arc<DefaultClient>), String> {
     if entries.len() == 1 {
-        let client_arc = Arc::new(build_client(entries[0], config)?);
+        let client_arc = Arc::new(build_client(entries[0], config, client_factory)?);
         let base = deployment_service(Arc::clone(&client_arc), entries[0].provider_model.clone());
         return Ok((base, client_arc));
     }
@@ -340,7 +628,7 @@ fn build_base_service(
     let mut deployments = Vec::with_capacity(entries.len());
     let mut first_client: Option<Arc<DefaultClient>> = None;
     for entry in entries.iter().copied() {
-        let client_arc = Arc::new(build_client(entry, config)?);
+        let client_arc = Arc::new(build_client(entry, config, client_factory)?);
         if first_client.is_none() {
             first_client = Some(Arc::clone(&client_arc));
         }
@@ -375,6 +663,7 @@ fn with_configured_model(mut request: LlmRequest, model: &str) -> LlmRequest {
         LlmRequestKind::Search(r) => model.clone_into(&mut r.model),
         LlmRequestKind::Ocr(r) => model.clone_into(&mut r.model),
         LlmRequestKind::ListModels => {}
+        _ => {}
     }
     request
 }
@@ -499,7 +788,7 @@ fn missing_classifier_credentials(config: &ProxyConfig) -> Result<Option<Arc<Mis
     };
     let client_config = classifier_client_config(api_key.as_deref(), base_url.as_deref(), config);
     match DefaultClient::new(client_config, Some(embedding_model)) {
-        Err(LiterLlmError::Authentication { message, status }) => {
+        Err(LiterLlmError::Authentication { message, status, .. }) => {
             Ok(Some(Arc::new(MissingProviderCredentials { message, status })))
         }
         Ok(_) => Ok(None),
@@ -528,7 +817,17 @@ fn guard_classifier_credentials(base: Bcs, config: &ProxyConfig) -> Result<Bcs, 
 }
 
 /// Build a `DefaultClient` from a `ModelEntry` and global config defaults.
-fn build_client(entry: &ModelEntry, config: &ProxyConfig) -> Result<DefaultClient, String> {
+///
+/// `client_factory`, when set, replaces this default construction entirely.
+fn build_client(
+    entry: &ModelEntry,
+    config: &ProxyConfig,
+    client_factory: Option<&ClientFactory>,
+) -> Result<DefaultClient, String> {
+    if let Some(factory) = client_factory {
+        return factory(entry, config);
+    }
+
     let api_key = entry.api_key.as_deref().unwrap_or("");
 
     let mut builder = ClientConfigBuilder::new(api_key);
@@ -547,7 +846,7 @@ fn build_client(entry: &ModelEntry, config: &ProxyConfig) -> Result<DefaultClien
 
 fn build_request_authenticated_client(mut config: ClientConfig, model: &str) -> Result<DefaultClient, LiterLlmError> {
     match DefaultClient::new(config.clone(), Some(model)) {
-        Err(LiterLlmError::Authentication { message, status }) => {
+        Err(LiterLlmError::Authentication { message, status, .. }) => {
             config.load_env = false;
             config.credential_provider = Some(Arc::new(MissingProviderCredentials { message, status }));
             DefaultClient::new(config, Some(model))
@@ -569,9 +868,31 @@ impl CredentialProvider for MissingProviderCredentials {
             Err(LiterLlmError::Authentication {
                 message: self.message.clone(),
                 status: self.status,
+                upstream: None,
             })
         })
     }
+}
+
+/// Handles to the state shared by every model group's Tower stack.
+///
+/// `ServicePool::from_config` builds one of these and layers the same instances
+/// into each group, so per-key limits, per-key spend, `[budget]` spend and
+/// guardrails stay pool-wide. Bundled into one struct so `build_service_stack`
+/// receives a single handle rather than four independent references.
+struct SharedStackState<'a> {
+    key_limit_layer: &'a KeyLimitLayer,
+    budget_ledger: &'a BudgetLedgerHandle,
+    budget_state: &'a Arc<BudgetState>,
+    guardrails: &'a Arc<GuardrailRegistry>,
+}
+
+/// Which budget ledger a model group's stack is built around.
+enum BudgetLedgerHandle {
+    /// The default in-memory ledger, layered as its concrete type.
+    Default(Arc<PerKeyBudgetLedger>),
+    /// A caller-supplied ledger, erased behind the trait object.
+    Custom(Arc<dyn BudgetLedger>),
 }
 
 /// Compose the Tower middleware stack, following the same layering order as
@@ -584,10 +905,14 @@ impl CredentialProvider for MissingProviderCredentials {
 /// 5. KeyLimit (per-virtual-key rpm/tpm — see issue #71)
 /// 6. Per-key budget ledger (calendar-month, per-virtual-key — see issue #71)
 /// 7. CostTracking
-/// 8. Budget (global/per-model, from `[budget]`)
+/// 8. Budget (global/per-model, from `[budget]` — one `BudgetState` shared by
+///    every model group, passed in by the caller)
 /// 9. Guardrail (from `[[guardrails]]`, conditional on a non-empty set)
 /// 10. Tracing
 /// 11. HooksLayer with usage sink (outermost, conditional on `usage_sink.is_some()`)
+/// 12. CacheStateLayer (outermost) so cache hits are visible to the charging layers
+///     below even when no usage sink is configured.
+/// 13. Embedder layers (outermost of all, one per `with_layer`/`with_layer_for`)
 ///
 /// HooksLayer sits outermost so it observes every request regardless of which
 /// inner layer produces the response (cache hit or live upstream).
@@ -597,13 +922,16 @@ impl CredentialProvider for MissingProviderCredentials {
 /// still inspected at the `Output` stage instead of replaying content that
 /// bypassed the check, and an `Input` block costs no upstream call. They sit
 /// inside Tracing so a block is still recorded as a request. ~keep
+///
+/// Embedder layers wrap `CacheStateLayer`, so they see every request — cache
+/// hit or live — and can rewrite it before the cache lookup and the response
+/// after it, while every built-in limit still applies underneath.
 fn build_service_stack(
     config: &ProxyConfig,
     base: Bcs,
     usage_sink: Option<Arc<dyn UsageSinkErased>>,
-    key_limit_layer: &KeyLimitLayer,
-    budget_ledger: &Arc<PerKeyBudgetLedger>,
-    guardrails: &Arc<GuardrailRegistry>,
+    shared: &SharedStackState<'_>,
+    hooks: &[&LayerHook],
 ) -> Bcs {
     let mut svc: Bcs = base;
 
@@ -641,12 +969,24 @@ fn build_service_stack(
         svc = tower::util::BoxCloneService::new(layer.layer(svc));
     }
 
-    svc = tower::util::BoxCloneService::new(key_limit_layer.layer(svc));
+    svc = if shared.key_limit_layer.has_store() {
+        tower::util::BoxCloneService::new(shared.key_limit_layer.layer_store_backed(svc))
+    } else {
+        tower::util::BoxCloneService::new(shared.key_limit_layer.layer(svc))
+    };
 
     // ~keep Hard enforcement: mirrors the pre-existing `KeyLimitService` budget
     // ~keep check it replaces, which always rejected (no soft mode for per-key budgets).
-    let budget_ledger_layer = BudgetLedgerLayer::new(Arc::clone(budget_ledger), Enforcement::Hard);
-    svc = tower::util::BoxCloneService::new(budget_ledger_layer.layer(svc));
+    svc = match shared.budget_ledger {
+        BudgetLedgerHandle::Default(ledger) => {
+            let layer = BudgetLedgerLayer::new(Arc::clone(ledger), Enforcement::Hard);
+            tower::util::BoxCloneService::new(layer.layer(svc))
+        }
+        BudgetLedgerHandle::Custom(ledger) => {
+            let layer = BudgetLedgerLayer::new(Arc::new(ErasedBudgetLedger(Arc::clone(ledger))), Enforcement::Hard);
+            tower::util::BoxCloneService::new(layer.layer(svc))
+        }
+    };
 
     if config.general.enable_cost_tracking {
         svc = tower::util::BoxCloneService::new(CostTrackingLayer.layer(svc));
@@ -662,7 +1002,10 @@ fn build_service_stack(
             model_limits: budget_cfg.model_limits.clone(),
             enforcement,
         };
-        let state = Arc::new(BudgetState::new());
+        // ~keep `budget_state` is shared across every group (see from_config), so
+        // ~keep global spend is accumulated once per proxy rather than once per
+        // ~keep model group.
+        let state = Arc::clone(shared.budget_state);
         let layer = BudgetLayer::new(tower_budget_cfg, state);
         svc = tower::util::BoxCloneService::new(layer.layer(svc));
     }
@@ -671,8 +1014,8 @@ fn build_service_stack(
     // ~keep per-request request serialization. This is safe only because
     // ~keep `build_registry` makes an empty registry mean "the operator configured
     // ~keep none" and never "some entry failed to build" — it aborts startup instead.
-    if !guardrails.is_empty() {
-        let layer = GuardrailLayer::with_registry(Arc::clone(guardrails));
+    if !shared.guardrails.is_empty() {
+        let layer = GuardrailLayer::with_registry(Arc::clone(shared.guardrails));
         svc = tower::util::BoxCloneService::new(layer.layer(svc));
     }
 
@@ -688,14 +1031,30 @@ fn build_service_stack(
         svc = tower::util::BoxCloneService::new(layer.layer(svc));
     }
 
+    // ~keep Outermost so the cache outcome is visible to the per-key limit layer
+    // ~keep (which reads it directly) and to `HooksLayer`. The core budget,
+    // ~keep rate-limit and cost layers also scope the cell themselves when no
+    // ~keep outer scope exists, but `HooksLayer` only does so when a usage sink
+    // ~keep is configured.
+    svc = tower::util::BoxCloneService::new(CacheStateLayer.layer(svc));
+
+    for hook in hooks {
+        svc = (**hook)(svc);
+    }
+
     svc
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::config::ProxyConfig;
-    use liter_llm::tower::CostRecordContext;
+    use liter_llm::tower::{
+        CostRecordContext, DimensionLimits, InMemoryBudgetLedger, InMemoryRateLimitStore, RateLimitDecision,
+        RateLimitLimits, RateLimitStoreError,
+    };
 
     #[test]
     fn deployment_mapping_changes_only_model_for_every_model_bearing_request() {
@@ -727,11 +1086,9 @@ mod tests {
         assert_eq!(cases.len(), 12);
         for (variant, payload) in cases {
             let kind = serde_json::from_value(json!({variant: payload})).expect("valid request variant");
-            let original = LlmRequest {
-                kind,
-                tenant_id: Some(TenantId::from("synthetic-tenant")),
-                idempotency_key: Some("synthetic-idempotency".to_owned()),
-            };
+            let original = LlmRequest::from_kind(kind)
+                .with_tenant_id("synthetic-tenant")
+                .with_idempotency_key("synthetic-idempotency");
             let mut expected = serde_json::to_value(&original.kind).expect("original JSON");
             expected[variant]["model"] = json!("openai/configured-model");
             let mapped = with_configured_model(original.clone(), "openai/configured-model");
@@ -740,7 +1097,7 @@ mod tests {
                 expected,
                 "{variant}"
             );
-            assert_eq!(mapped.tenant_id, original.tenant_id, "{variant}");
+            assert_eq!(mapped.tenant_id(), original.tenant_id(), "{variant}");
             assert_eq!(mapped.idempotency_key, original.idempotency_key, "{variant}");
             assert_eq!(mapped.model(), Some("openai/configured-model"), "{variant}");
         }
@@ -753,8 +1110,8 @@ mod tests {
             .with_idempotency_key("synthetic-idempotency");
         let mapped = with_configured_model(original.clone(), "openai/configured-model");
         assert_eq!(mapped.model(), None);
-        assert_eq!(serde_json::to_value(mapped.kind).expect("mapped JSON"), "ListModels");
-        assert_eq!(mapped.tenant_id, original.tenant_id);
+        assert_eq!(serde_json::to_value(&mapped.kind).expect("mapped JSON"), "ListModels");
+        assert_eq!(mapped.tenant_id(), original.tenant_id());
         assert_eq!(mapped.idempotency_key, original.idempotency_key);
     }
 
@@ -803,7 +1160,7 @@ api_key = "sk-test"
     #[test]
     fn model_for_a_provider_without_route_and_without_base_url_is_refused() {
         let config = config_with_unrouted_model("");
-        let message = build_client(&config.models[0], &config)
+        let message = build_client(&config.models[0], &config, None)
             .err()
             .expect("the client must not build");
         assert!(message.contains("failed to build client for model 'm1'"), "{message}");
@@ -820,7 +1177,7 @@ api_key = "sk-test"
     #[test]
     fn model_for_a_provider_without_route_builds_with_a_base_url() {
         let config = config_with_unrouted_model("base_url = \"http://127.0.0.1:9/v1\"");
-        build_client(&config.models[0], &config).expect("a base_url lifts the refusal");
+        build_client(&config.models[0], &config, None).expect("a base_url lifts the refusal");
         ServicePool::from_config(&config, None).expect("the pool builds");
     }
 
@@ -935,6 +1292,98 @@ interval_secs = 10
         let pool = ServicePool::from_config(&config, None).expect("should build with middleware");
         assert!(pool.has_any_service());
         assert!(pool.get_service("gpt").is_ok());
+    }
+
+    fn chat_for_model(model: &str, content: &str) -> LlmRequest {
+        let chat = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": content }],
+        }))
+        .expect("chat request fixture should deserialize");
+        LlmRequest::Chat(chat)
+    }
+
+    /// `[budget] global_limit` must cap spend across the whole proxy, not once
+    /// per model group: `ServicePool::from_config` builds a separate Tower
+    /// stack for every model name, and a `BudgetState` per stack made the
+    /// effective cap N times the configured value with N model groups.
+    #[tokio::test]
+    async fn global_budget_limit_is_shared_across_model_groups() {
+        use tower::ServiceExt;
+
+        let upstream = wiremock::MockServer::start().await;
+        // 100k prompt + 50k completion at gpt-4o pricing is $0.75.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "probe",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 100_000, "completion_tokens": 50_000, "total_tokens": 150_000},
+            })))
+            .mount(&upstream)
+            .await;
+
+        let config = ProxyConfig::from_toml_str(&format!(
+            r#"
+[[models]]
+name = "model-a"
+provider_model = "openai/gpt-4o"
+api_key = "sk-a"
+base_url = "{}"
+
+[[models]]
+name = "model-b"
+provider_model = "openai/gpt-4o"
+api_key = "sk-b"
+base_url = "{}"
+
+[budget]
+global_limit = 1.0
+enforcement = "hard"
+"#,
+            upstream.uri(),
+            upstream.uri()
+        ))
+        .expect("valid TOML");
+
+        let pool = ServicePool::from_config(&config, None).expect("pool should build");
+
+        pool.get_service("model-a")
+            .expect("service for model-a")
+            .oneshot(chat_for_model("gpt-4o", "first"))
+            .await
+            .expect("the first group starts with the full global budget");
+        pool.get_service("model-b")
+            .expect("service for model-b")
+            .oneshot(chat_for_model("gpt-4o", "second"))
+            .await
+            .expect("the second group is still under the global limit after $0.75 of spend");
+
+        let spend = pool.budget_state().global_spend();
+        assert!(
+            spend > 1.0,
+            "both model groups must charge the same accumulator, got ${spend}"
+        );
+
+        // Spend is now $1.50 across both groups, above the $1.00 global limit.
+        let error = pool
+            .get_service("model-b")
+            .expect("service for model-b")
+            .oneshot(chat_for_model("gpt-4o", "third"))
+            .await
+            .expect_err("a shared global budget must reject the second group once the sum exceeds the limit");
+
+        assert!(
+            matches!(error, LiterLlmError::BudgetExceeded { .. }),
+            "expected BudgetExceeded from the shared budget state, got: {error:?}"
+        );
+        assert_eq!(
+            upstream.received_requests().await.expect("recorded requests").len(),
+            2,
+            "the over-budget request must be rejected before reaching upstream"
+        );
     }
 
     /// Regression test for the "extra deployments are silently dropped" gap:
@@ -1131,8 +1580,8 @@ model = "anthropic/claude-sonnet-4-5"
             "must be the configured Semantic strategy, not a silent RoundRobin default"
         );
 
-        let (_base, _client) =
-            build_base_service(&entries, &config, &routing_strategy).expect("router should build across both entries");
+        let (_base, _client) = build_base_service(&entries, &config, &routing_strategy, None)
+            .expect("router should build across both entries");
     }
 
     /// A `strategy = "embedding"` classifier config must build successfully
@@ -1239,22 +1688,72 @@ models = ["test-model"]
         let tenant = tenant_of(&config, "vk-a");
 
         pool.budget_ledger
-            .record(&CostRecordContext {
-                model: "test-model",
-                provider: "openai",
-                tenant_id: Some(tenant.as_ref()),
-                user_id: None,
-                api_key_id: None,
-                cost_usd: 5.0,
-                tokens_in: 100,
-                tokens_out: 50,
-                timestamp: std::time::SystemTime::now(),
-            })
+            .record(
+                &CostRecordContext::new("test-model", "openai", std::time::SystemTime::now())
+                    .with_identities(Some(tenant.as_ref()), None, None)
+                    .with_usage(5.0, 100, 50),
+            )
             .await;
 
         let result = pool.check_realtime_session_start(&tenant, "test-model").await;
         assert!(result.is_err(), "spend above budget_limit must reject the session");
         assert_eq!(result.unwrap_err().error_type(), "BudgetExceeded");
+    }
+
+    /// A resolver-backed key must be held to the rpm it resolved at when it
+    /// opens a realtime session, even though `[[keys]]` lists no such tenant.
+    #[tokio::test]
+    async fn check_realtime_session_start_for_key_rejects_resolved_rpm() {
+        let config = config_with_keyed_model("");
+        let pool = ServicePool::from_config(&config, None).expect("should build");
+        let key_ctx = resolver_key_context("acme", liter_llm::tenant::RequestLimits::new(Some(1), None, None));
+
+        let first = pool.check_realtime_session_start_for_key(&key_ctx, "test-model").await;
+        assert!(first.is_ok(), "first session should be allowed, got: {first:?}");
+
+        let second = pool.check_realtime_session_start_for_key(&key_ctx, "test-model").await;
+        assert_eq!(
+            second.expect_err("rpm=1 must reject the second session").error_type(),
+            "RateLimited"
+        );
+    }
+
+    /// A resolver-backed key's own budget must gate a realtime session through
+    /// the same ledger unary calls record into. Without the key-aware gate the
+    /// check carried no cap and admitted the session.
+    #[tokio::test]
+    async fn check_realtime_session_start_for_key_rejects_resolved_budget() {
+        let config = config_with_keyed_model("");
+        let pool = ServicePool::from_config(&config, None).expect("should build");
+        let key_ctx = resolver_key_context("acme", liter_llm::tenant::RequestLimits::new(None, None, Some(1.0)));
+
+        pool.budget_ledger
+            .record(
+                &CostRecordContext::new("test-model", "openai", std::time::SystemTime::now())
+                    .with_identities(Some("acme"), None, Some("key-a"))
+                    .with_usage(5.0, 0, 0),
+            )
+            .await;
+
+        let result = pool.check_realtime_session_start_for_key(&key_ctx, "test-model").await;
+        assert_eq!(
+            result
+                .expect_err("spend above the resolved budget must reject")
+                .error_type(),
+            "BudgetExceeded"
+        );
+    }
+
+    /// A key resolved outside `[[keys]]`, with an explicit stable key id.
+    fn resolver_key_context(tenant: &str, limits: liter_llm::tenant::RequestLimits) -> KeyContext {
+        KeyContext {
+            key_id: "sk-resolved".into(),
+            api_key_id: Some("key-a".into()),
+            allowed_models: None,
+            is_master: false,
+            tenant_id: TenantId::from(tenant),
+            limits,
+        }
     }
 
     // ~keep Guardrail wiring for the unary Tower path. `[[guardrails]]` had no
@@ -1283,8 +1782,12 @@ action = { kind = "block", code = 1100, reason_prefix = "SSN detected" }
 "#;
 
     fn chat_with(content: &str) -> LlmRequest {
+        chat_for("gpt", content)
+    }
+
+    fn chat_for(model: &str, content: &str) -> LlmRequest {
         let chat = serde_json::from_value(serde_json::json!({
-            "model": "gpt",
+            "model": model,
             "messages": [{ "role": "user", "content": content }],
         }))
         .expect("chat request fixture should deserialize");
@@ -1592,5 +2095,454 @@ embedding = [1.0, 0.0, 0.0]
 "#,
         )
         .unwrap()
+    }
+
+    /// A config whose single model is priced under its own alias, so the budget
+    /// layer can price both the pre-flight estimate and the recorded usage.
+    fn keyed_priced_config(key_toml: &str, base_url: &str) -> ProxyConfig {
+        ProxyConfig::from_toml_str(&format!(
+            r#"
+[[models]]
+name = "gpt-4o"
+provider_model = "openai/gpt-4o"
+api_key = "sk-test"
+base_url = "{base_url}"
+
+[[keys]]
+key = "vk-a"
+models = ["gpt-4o"]
+{key_toml}
+"#
+        ))
+        .expect("valid TOML")
+    }
+
+    /// Serve a successful chat completion with usage, so the layers have a
+    /// priced response to settle and account against.
+    async fn mount_chat_ok(upstream: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chatcmpl-custom-store",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+            })))
+            .mount(upstream)
+            .await;
+    }
+
+    /// A ledger that records whether the proxy drove its reservation path,
+    /// while delegating the actual accounting to the in-memory implementation.
+    struct RecordingLedger {
+        inner: InMemoryBudgetLedger,
+        reserves: AtomicUsize,
+        settles: AtomicUsize,
+    }
+
+    impl RecordingLedger {
+        fn new(limit_usd: f64, tenant: &str, window: Duration) -> Self {
+            Self {
+                inner: InMemoryBudgetLedger::new(
+                    {
+                        let mut limits = DimensionLimits::default();
+                        limits.per_tenant = HashMap::from([(tenant.to_owned(), limit_usd)]);
+                        limits
+                    },
+                    window,
+                ),
+                reserves: AtomicUsize::new(0),
+                settles: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl BudgetLedger for RecordingLedger {
+        fn record<'a>(&'a self, ctx: &'a CostRecordContext<'a>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            self.inner.record(ctx)
+        }
+
+        fn check<'a>(
+            &'a self,
+            ctx: &'a CostCheckContext<'a>,
+        ) -> Pin<Box<dyn Future<Output = BudgetVerdict> + Send + 'a>> {
+            self.inner.check(ctx)
+        }
+
+        fn snapshot(&self) -> BudgetSnapshot {
+            self.inner.snapshot()
+        }
+
+        fn reserve<'a>(
+            &'a self,
+            ctx: &'a CostCheckContext<'a>,
+            estimate_usd: f64,
+        ) -> Pin<Box<dyn Future<Output = Reservation> + Send + 'a>> {
+            self.reserves.fetch_add(1, Ordering::SeqCst);
+            self.inner.reserve(ctx, estimate_usd)
+        }
+
+        fn settle<'a>(
+            &'a self,
+            reservation: Reservation,
+            actual_usd: Option<f64>,
+            usage: Option<Usage>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            self.settles.fetch_add(1, Ordering::SeqCst);
+            self.inner.settle(reservation, actual_usd, usage)
+        }
+    }
+
+    /// A rate-limit store that records admissions while delegating window
+    /// accounting to the in-memory implementation.
+    #[derive(Default)]
+    struct RecordingStore {
+        inner: InMemoryRateLimitStore,
+        acquires: AtomicUsize,
+        records: AtomicUsize,
+    }
+
+    impl RateLimitStore for RecordingStore {
+        fn acquire<'a>(
+            &'a self,
+            key: &'a str,
+            limits: RateLimitLimits,
+            window: Duration,
+        ) -> BoxFuture<'a, Result<RateLimitDecision, RateLimitStoreError>> {
+            self.acquires.fetch_add(1, Ordering::SeqCst);
+            self.inner.acquire(key, limits, window)
+        }
+
+        fn record<'a>(
+            &'a self,
+            key: &'a str,
+            tokens: u64,
+            window: Duration,
+        ) -> BoxFuture<'a, Result<(), RateLimitStoreError>> {
+            self.records.fetch_add(1, Ordering::SeqCst);
+            self.inner.record(key, tokens, window)
+        }
+
+        fn observe<'a>(
+            &'a self,
+            key: &'a str,
+            usd: f64,
+            window: Duration,
+        ) -> BoxFuture<'a, Result<f64, RateLimitStoreError>> {
+            self.inner.observe(key, usd, window)
+        }
+    }
+
+    /// A caller-supplied ledger must receive the pre-flight reservation and the
+    /// settlement for real proxy traffic, and the spend must land in it.
+    #[tokio::test]
+    async fn supplied_budget_ledger_reserves_and_settles_proxy_traffic() {
+        use tower::ServiceExt;
+
+        let upstream = wiremock::MockServer::start().await;
+        mount_chat_ok(&upstream).await;
+        let config = keyed_priced_config("", &upstream.uri());
+        let tenant = tenant_of(&config, "vk-a");
+        let ledger = Arc::new(RecordingLedger::new(100.0, tenant.as_ref(), Duration::from_secs(3600)));
+        let pool = ServicePool::from_config_with_options(
+            &config,
+            None,
+            ServicePoolOptions::default().with_budget_ledger(ledger.clone()),
+        )
+        .expect("pool should build");
+
+        let response = pool
+            .get_service("gpt-4o")
+            .expect("service for configured model")
+            .oneshot(chat_for("gpt-4o", "hello").with_tenant_id(tenant.clone()))
+            .await
+            .expect("request should be admitted");
+        assert!(matches!(response, LlmResponse::Chat(_)));
+
+        assert_eq!(
+            ledger.reserves.load(Ordering::SeqCst),
+            1,
+            "the supplied ledger must receive the pre-flight reservation"
+        );
+        assert_eq!(
+            ledger.settles.load(Ordering::SeqCst),
+            1,
+            "the supplied ledger must receive the settlement"
+        );
+        let spend = ledger
+            .snapshot()
+            .per_tenant
+            .get(tenant.as_ref())
+            .copied()
+            .unwrap_or_default();
+        assert!(
+            spend > 0.0,
+            "settled spend must reach the supplied ledger, got ${spend}"
+        );
+    }
+
+    /// A custom ledger and a custom store installed together must both see a
+    /// virtual key's traffic.
+    #[tokio::test]
+    async fn supplied_ledger_and_store_are_both_used_for_virtual_keys() {
+        use tower::ServiceExt;
+
+        let upstream = wiremock::MockServer::start().await;
+        mount_chat_ok(&upstream).await;
+        let config = keyed_priced_config("rpm = 5", &upstream.uri());
+        let tenant = tenant_of(&config, "vk-a");
+        let ledger = Arc::new(RecordingLedger::new(100.0, tenant.as_ref(), Duration::from_secs(3600)));
+        let store = Arc::new(RecordingStore::default());
+        let pool = ServicePool::from_config_with_options(
+            &config,
+            None,
+            ServicePoolOptions::default()
+                .with_budget_ledger(ledger.clone())
+                .with_rate_limit_store(store.clone()),
+        )
+        .expect("pool should build");
+
+        pool.get_service("gpt-4o")
+            .expect("service for configured model")
+            .oneshot(chat_for("gpt-4o", "hello").with_tenant_id(tenant))
+            .await
+            .expect("request should be admitted");
+
+        assert_eq!(ledger.reserves.load(Ordering::SeqCst), 1);
+        assert_eq!(ledger.settles.load(Ordering::SeqCst), 1);
+        assert_eq!(store.acquires.load(Ordering::SeqCst), 1);
+        assert_eq!(store.records.load(Ordering::SeqCst), 1);
+    }
+
+    /// The supplied ledger's own per-tenant limit must be enforced for a
+    /// virtual key, and a rejected call must never reach the upstream.
+    #[tokio::test]
+    async fn supplied_budget_ledger_can_reject_a_virtual_key() {
+        use tower::ServiceExt;
+
+        let upstream = wiremock::MockServer::start().await;
+        mount_chat_ok(&upstream).await;
+        let config = keyed_priced_config("", &upstream.uri());
+        let tenant = tenant_of(&config, "vk-a");
+        let ledger = Arc::new(RecordingLedger::new(0.01, tenant.as_ref(), Duration::from_secs(3600)));
+        ledger
+            .record(
+                &CostRecordContext::new("gpt-4o", "openai", std::time::SystemTime::now())
+                    .with_identities(Some(tenant.as_ref()), None, None)
+                    .with_usage(1.0, 0, 0),
+            )
+            .await;
+
+        let pool = ServicePool::from_config_with_options(
+            &config,
+            None,
+            ServicePoolOptions::default().with_budget_ledger(ledger.clone()),
+        )
+        .expect("pool should build");
+
+        let error = pool
+            .get_service("gpt-4o")
+            .expect("service for configured model")
+            .oneshot(chat_for("gpt-4o", "hello").with_tenant_id(tenant))
+            .await
+            .expect_err("spend above the supplied ledger's limit must reject the request");
+
+        assert!(
+            matches!(error, LiterLlmError::BudgetExceeded { .. }),
+            "expected the supplied ledger's rejection, got: {error:?}"
+        );
+        assert_eq!(
+            upstream.received_requests().await.unwrap().len(),
+            0,
+            "a budget rejection must not reach the upstream"
+        );
+    }
+
+    /// A supplied rate-limit store must see admissions, receive token usage,
+    /// and own the rejection once a virtual key's rpm is exhausted.
+    #[tokio::test]
+    async fn supplied_rate_limit_store_admits_records_and_rejects() {
+        use tower::ServiceExt;
+
+        let upstream = wiremock::MockServer::start().await;
+        mount_chat_ok(&upstream).await;
+        let config = keyed_priced_config("rpm = 1", &upstream.uri());
+        let tenant = tenant_of(&config, "vk-a");
+        let store = Arc::new(RecordingStore::default());
+        let pool = ServicePool::from_config_with_options(
+            &config,
+            None,
+            ServicePoolOptions::default().with_rate_limit_store(store.clone()),
+        )
+        .expect("pool should build");
+
+        let service = pool.get_service("gpt-4o").expect("service for configured model");
+        let request = chat_for("gpt-4o", "hello").with_tenant_id(tenant);
+
+        service
+            .clone()
+            .oneshot(request.clone())
+            .await
+            .expect("first request should be admitted");
+        assert_eq!(store.acquires.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.records.load(Ordering::SeqCst),
+            1,
+            "token usage must reach the supplied store"
+        );
+
+        let rejected = service
+            .oneshot(request)
+            .await
+            .expect_err("rpm=1 must reject the second request");
+        assert!(
+            matches!(rejected, LiterLlmError::RateLimited { .. }),
+            "the supplied store's rejection must surface as RateLimited, got: {rejected:?}"
+        );
+        assert_eq!(store.acquires.load(Ordering::SeqCst), 2);
+    }
+
+    /// Hot-reloaded `[[keys]]` limits must reach a supplied rate-limit store
+    /// without rebuilding the layer.
+    #[tokio::test]
+    async fn supplied_rate_limit_store_sees_hot_reloaded_limits() {
+        use tower::ServiceExt;
+
+        let upstream = wiremock::MockServer::start().await;
+        mount_chat_ok(&upstream).await;
+        let mut config = keyed_priced_config("rpm = 1", &upstream.uri());
+        let tenant = tenant_of(&config, "vk-a");
+        let store = Arc::new(RecordingStore::default());
+        let pool = ServicePool::from_config_with_options(
+            &config,
+            None,
+            ServicePoolOptions::default().with_rate_limit_store(store.clone()),
+        )
+        .expect("pool should build");
+
+        let service = pool.get_service("gpt-4o").expect("service for configured model");
+        let request = chat_for("gpt-4o", "hello").with_tenant_id(tenant);
+        service
+            .clone()
+            .oneshot(request.clone())
+            .await
+            .expect("first request should be admitted");
+        service
+            .clone()
+            .oneshot(request.clone())
+            .await
+            .expect_err("rpm=1 must reject the second request");
+
+        config.keys[0].rpm = Some(5);
+        pool.update_key_limits(&config.keys);
+
+        service
+            .oneshot(request)
+            .await
+            .expect("the reloaded rpm=5 must admit the request through the supplied store");
+        assert_eq!(store.acquires.load(Ordering::SeqCst), 3);
+    }
+
+    /// The realtime session-start gate must consult the same supplied store as
+    /// unary traffic.
+    #[tokio::test]
+    async fn realtime_session_start_uses_supplied_rate_limit_store() {
+        let config = keyed_priced_config("rpm = 1", "http://127.0.0.1:9");
+        let tenant = tenant_of(&config, "vk-a");
+        let store = Arc::new(RecordingStore::default());
+        let pool = ServicePool::from_config_with_options(
+            &config,
+            None,
+            ServicePoolOptions::default().with_rate_limit_store(store.clone()),
+        )
+        .expect("pool should build");
+
+        pool.check_realtime_session_start(&tenant, "gpt-4o")
+            .await
+            .expect("first session should be allowed");
+        let second = pool.check_realtime_session_start(&tenant, "gpt-4o").await;
+        assert!(
+            second.is_err(),
+            "rpm=1 must reject the second session through the supplied store"
+        );
+        assert_eq!(second.unwrap_err().error_type(), "RateLimited");
+        assert_eq!(store.acquires.load(Ordering::SeqCst), 2);
+    }
+
+    /// Without supplied stores the pool keeps the in-memory enforcement it had
+    /// before, and still owns the default ledger that reloads update.
+    #[tokio::test]
+    async fn default_pool_keeps_in_memory_key_limits() {
+        use tower::ServiceExt;
+
+        let upstream = wiremock::MockServer::start().await;
+        mount_chat_ok(&upstream).await;
+        let config = keyed_priced_config("rpm = 1", &upstream.uri());
+        let tenant = tenant_of(&config, "vk-a");
+        let pool = ServicePool::from_config(&config, None).expect("pool should build");
+        assert!(
+            pool.default_budget_ledger.is_some(),
+            "the default path must build and retain its in-memory ledger"
+        );
+
+        let service = pool.get_service("gpt-4o").expect("service for configured model");
+        let request = chat_for("gpt-4o", "hello").with_tenant_id(tenant);
+        service
+            .clone()
+            .oneshot(request.clone())
+            .await
+            .expect("first request should be admitted");
+        let rejected = service
+            .oneshot(request)
+            .await
+            .expect_err("rpm=1 must still reject the second request");
+        assert!(matches!(rejected, LiterLlmError::RateLimited { .. }));
+    }
+
+    /// The configured budget window must reach the default ledger: spend above
+    /// the limit rejects inside the window and is forgiven after it elapses.
+    #[tokio::test]
+    async fn configured_budget_window_applies_to_the_default_ledger() {
+        let config = keyed_priced_config("budget_limit = 1.0", "http://127.0.0.1:9");
+        let tenant = tenant_of(&config, "vk-a");
+        let pool = ServicePool::from_config_with_options(
+            &config,
+            None,
+            ServicePoolOptions::default().with_budget_window(Duration::from_secs(60)),
+        )
+        .expect("pool should build");
+        let now = std::time::SystemTime::now();
+
+        pool.budget_ledger
+            .record(
+                &CostRecordContext::new("gpt-4o", "openai", now)
+                    .with_identities(Some(tenant.as_ref()), None, None)
+                    .with_usage(5.0, 0, 0),
+            )
+            .await;
+
+        let check_at = |timestamp| {
+            CostCheckContext::new("gpt-4o", "openai", timestamp).with_identities(Some(tenant.as_ref()), None, None)
+        };
+
+        let within = pool.budget_ledger.check(&check_at(now)).await;
+        assert!(
+            matches!(within, BudgetVerdict::Reject { .. }),
+            "spend inside the configured window must reject, got: {within:?}"
+        );
+
+        let after = pool
+            .budget_ledger
+            .check(&check_at(now + Duration::from_secs(120)))
+            .await;
+        assert!(
+            matches!(after, BudgetVerdict::Allow),
+            "spend must roll over after the configured window, got: {after:?}"
+        );
     }
 }

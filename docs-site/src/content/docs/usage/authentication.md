@@ -1,17 +1,18 @@
 ---
-description: "Configure Azure AD, AWS Bedrock STS, and Vertex AI OAuth2 authentication for liter-llm."
+description: "Configure Azure client credentials, managed identity, workload identity and certificate auth, AWS Bedrock (API key, STS and the default AWS credential chain), and Vertex AI OAuth2 authentication for liter-llm."
 title: "Authentication"
 ---
 
-Liter-llm supports three enterprise credential flows in addition plain API keys: Azure AD client credentials, AWS STS web identity (for Bedrock), and Google Vertex AI service-account OAuth2. Each provider implements the `CredentialProvider` trait, which resolves a fresh credential before each request and caches it until five minutes before expiry.
+Liter-llm supports several enterprise credential flows in addition to plain API keys: Azure client credentials, managed identity, workload identity and certificate credentials; AWS STS web identity or the default AWS credential chain (for Bedrock); and Google Vertex AI service-account OAuth2. Each provider implements the `CredentialProvider` trait, which resolves a fresh credential before each request and caches it until five minutes before expiry.
 
 Feature flags gate each provider at compile time:
 
-| Feature flag   | Provider         | Credential type                              |
-| -------------- | ---------------- | -------------------------------------------- |
-| `azure-auth`   | Azure OpenAI     | Bearer token (OAuth2 client credentials)     |
-| `bedrock-auth` | AWS Bedrock      | AWS SigV4 credentials (STS web identity)     |
-| `vertex-auth`  | Google Vertex AI | Bearer token (service-account JWT assertion) |
+| Feature flag   | Provider         | Credential type                                                       |
+| -------------- | ---------------- | --------------------------------------------------------------------- |
+| `azure-auth`   | Azure OpenAI     | Bearer token (client secret, managed identity, workload identity, certificate) |
+| `bedrock-auth` | AWS Bedrock      | AWS SigV4 credentials (STS web identity)                              |
+| `bedrock-credentials` | AWS Bedrock | AWS SigV4 credentials from the default AWS chain                     |
+| `vertex-auth`  | Google Vertex AI | Bearer token (service-account JWT assertion)                          |
 
 Enable the relevant flag when adding liter-llm to `Cargo.toml`:
 
@@ -41,19 +42,20 @@ All three built-in providers implement read-lock caching with a write-lock refre
 
 `AzureAdCredentialProvider` exchanges a client secret for a bearer token via the Microsoft Identity Platform v2.0 token endpoint. Tokens are cached and refreshed five minutes before expiry.
 
-**Token endpoint:** `https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token`
+**Token endpoint:** `{authority}/{tenant}/oauth2/v2.0/token`, where the authority defaults to `https://login.microsoftonline.com`
 
 **Default scope:** `https://cognitiveservices.azure.com/.default` (Azure OpenAI)
 
 ### Environment variables
 
-| Variable              | Required | Description                                                               |
-| --------------------- | -------- | ------------------------------------------------------------------------- |
-| `AZURE_TENANT_ID`     | yes      | Azure AD tenant ID.                                                       |
-| `AZURE_CLIENT_ID`     | yes      | Application (client) ID.                                                  |
-| `AZURE_CLIENT_SECRET` | yes      | Client secret value.                                                      |
-| `AZURE_AD_TOKEN`      | no       | Static bearer token. When set, skips the OAuth flow entirely.             |
-| `AZURE_AD_SCOPE`      | no       | OAuth2 scope. Defaults to `https://cognitiveservices.azure.com/.default`. |
+| Variable               | Required | Description                                                               |
+| ---------------------- | -------- | ------------------------------------------------------------------------- |
+| `AZURE_TENANT_ID`      | yes      | Azure AD tenant ID.                                                       |
+| `AZURE_CLIENT_ID`      | yes      | Application (client) ID.                                                  |
+| `AZURE_CLIENT_SECRET`  | yes      | Client secret value.                                                      |
+| `AZURE_AD_TOKEN`       | no       | Static bearer token. When set, skips the OAuth flow entirely.             |
+| `AZURE_AUTHORITY_HOST` | no       | Authority host for sovereign clouds. Defaults to `https://login.microsoftonline.com`. |
+| `AZURE_AD_SCOPE`       | no       | OAuth2 scope. Defaults to `https://cognitiveservices.azure.com/.default`. |
 
 `AZURE_AD_TOKEN` takes precedence. If it is set, none of the other three variables are read.
 
@@ -73,9 +75,75 @@ let provider = AzureAdCredentialProvider::new(
     SecretString::from("my-client-secret".to_owned()),
 );
 
-// Custom scope:
+// Custom scope and a sovereign authority host:
 let provider = AzureAdCredentialProvider::new(tenant, client_id, secret)
-    .with_scope("https://custom.scope/.default");
+    .with_scope("https://custom.scope/.default")
+    .with_authority_host("https://login.microsoftonline.us");
+```
+
+## Azure managed identity
+
+`AzureManagedIdentityCredentialProvider` authenticates with the identity Azure gives the workload, so no secret is stored in configuration. It uses the App Service / Container Apps `IDENTITY_ENDPOINT` with `IDENTITY_HEADER` when the platform sets them, and the Instance Metadata Service (`169.254.169.254`) otherwise. Tokens are cached and refreshed five minutes before expiry.
+
+| Variable            | Required | Description                                                        |
+| ------------------- | -------- | ------------------------------------------------------------------ |
+| `IDENTITY_ENDPOINT` | no       | App Service / Container Apps token endpoint.                       |
+| `IDENTITY_HEADER`   | with the endpoint | Header value the identity endpoint requires.              |
+| `AZURE_CLIENT_ID`   | no       | Selects a user-assigned identity.                                  |
+| `AZURE_AD_SCOPE`    | no       | OAuth2 scope. Defaults to `https://cognitiveservices.azure.com/.default`. |
+
+```rust
+use liter_llm::auth::azure_identity::AzureManagedIdentityCredentialProvider;
+
+let provider = AzureManagedIdentityCredentialProvider::from_env()?;
+
+// Explicit user-assigned identity against IMDS:
+let provider = AzureManagedIdentityCredentialProvider::new()
+    .with_client_id("my-user-assigned-client-id");
+```
+
+The well-known metadata endpoints are the only private addresses the `DenyPrivate` outbound policy lets a credential provider reach, and only on that provider's own client. A caller-controlled endpoint override does not inherit the exemption.
+
+## Azure workload identity
+
+`AzureWorkloadIdentityCredentialProvider` exchanges the federated token projected into `AZURE_FEDERATED_TOKEN_FILE` for an access token, the AKS workload identity flow. The token file is read again on every refresh, so platform rotation is picked up without rebuilding the provider.
+
+| Variable                       | Required | Description                                                       |
+| ------------------------------ | -------- | ----------------------------------------------------------------- |
+| `AZURE_TENANT_ID`              | yes      | Azure AD tenant ID.                                               |
+| `AZURE_CLIENT_ID`              | yes      | Application (client) ID of the federated credential.              |
+| `AZURE_FEDERATED_TOKEN_FILE`   | yes      | Path to the projected federated token.                            |
+| `AZURE_AUTHORITY_HOST`         | no       | Authority host. Defaults to `https://login.microsoftonline.com`.  |
+| `AZURE_AD_SCOPE`               | no       | OAuth2 scope. Defaults to `https://cognitiveservices.azure.com/.default`. |
+
+```rust
+use liter_llm::auth::azure_identity::AzureWorkloadIdentityCredentialProvider;
+
+let provider = AzureWorkloadIdentityCredentialProvider::from_env()?;
+
+// Explicit configuration:
+let provider = AzureWorkloadIdentityCredentialProvider::new(
+    "my-tenant-id",
+    "my-client-id",
+    "/var/run/secrets/azure/tokens/azure-identity-token",
+)
+.with_authority_host("https://login.microsoftonline.us");
+```
+
+## Azure certificate credentials
+
+`AzureCertificateCredentialProvider` signs a short-lived client assertion with a certificate private key instead of sending a secret. Pass the DER certificate (or a PEM certificate with `from_pem` / `from_pem_files`) and a PKCS#8 private key.
+
+```rust
+use liter_llm::auth::azure_identity::AzureCertificateCredentialProvider;
+use secrecy::SecretString;
+
+let provider = AzureCertificateCredentialProvider::from_pem_files(
+    "my-tenant-id",
+    "my-client-id",
+    "certificate.pem",
+    "certificate-key.pem",
+)?;
 ```
 
 Set the provider on the client config and point `base_url` at your Azure OpenAI deployment endpoint:
@@ -100,11 +168,41 @@ With the `bedrock` feature, any access-key, secret or session-token field set ex
 
 With a `base_url`, the client reads these variables only for a `bedrock/<model>` hint. A bare `bedrock` hint at a `base_url` reads no AWS variable, and the client signs only with keys set on the client config.
 
+## AWS Bedrock (default credential chain)
+
+With the `bedrock-credentials` feature, a Bedrock client that has no static key installs `AwsCredentialChain`. It resolves credentials from the sources an AWS workload already has, in the AWS default order:
+
+1. environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`);
+2. the shared config and credentials files (`AWS_PROFILE`), including `sso_session` / `sso_start_url` profiles and `credential_process`;
+3. web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), the EKS IRSA flow;
+4. container credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `AWS_CONTAINER_CREDENTIALS_FULL_URI`, including EKS pod identity);
+5. EC2 instance metadata (IMDSv2).
+
+The cache refreshes five minutes before the `Expiration` the source returned; the chain never assumes a one-hour lifetime. `AWS_ROLE_DURATION_SECONDS` requests an explicit STS session duration, and is omitted by default so STS applies the role's own limit.
+
+Static credentials keep their existing precedence: an explicit `bedrock_credentials(...)` pair, `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, or `AWS_BEARER_TOKEN_BEDROCK` suppresses the chain.
+
+```toml
+liter-llm = { version = "...", features = ["bedrock", "bedrock-credentials"] }
+```
+
+```rust
+use liter_llm::{ClientConfigBuilder, DefaultClient};
+
+// No api_key, no bedrock_credentials: the chain is installed automatically.
+let config = ClientConfigBuilder::new("")
+    .bedrock_region("us-east-1")
+    .build();
+let client = DefaultClient::new(config, Some("bedrock/anthropic.claude-3-sonnet-20240229-v1:0"))?;
+```
+
+The chain uses the crate's outbound policy. Under `DenyPrivate`, the well-known metadata literals (`169.254.169.254`, `169.254.170.2`, `169.254.170.23`) remain reachable so credential fetches work; every other private address is still refused, and a hostname that resolves to a metadata address is not exempt.
+
 ## AWS Bedrock (STS web identity)
 
 `WebIdentityCredentialProvider` reads an OIDC JWT from a file, calls the STS `AssumeRoleWithWebIdentity` endpoint, and returns temporary AWS credentials for SigV4 signing. This is the standard flow for EKS pods using IAM Roles for Service Accounts (IRSA).
 
-Temporary credentials have a default lifetime of 3,600 seconds and are refreshed five minutes before expiry.
+Temporary credentials are refreshed five minutes before the `Expiration` STS returns. By default no `DurationSeconds` is requested, so STS applies the role's own maximum session duration; `AWS_ROLE_DURATION_SECONDS` requests a specific duration when the role allows it.
 
 :::note[SigV4 signing]
 SigV4 request signing is handled by the Bedrock provider crate (`crates/liter-llm/src/provider/bedrock.rs`), not by this credential provider. `WebIdentityCredentialProvider` only supplies the `access_key_id`, `secret_access_key`, and `session_token`.
@@ -117,6 +215,7 @@ SigV4 request signing is handled by the Bedrock provider crate (`crates/liter-ll
 | `AWS_ROLE_ARN`                | yes      | ARN of the IAM role to assume.                                    |
 | `AWS_WEB_IDENTITY_TOKEN_FILE` | yes      | Path to the file containing the OIDC JWT.                         |
 | `AWS_ROLE_SESSION_NAME`       | no       | Session name. Defaults to `liter-llm-session`.                    |
+| `AWS_ROLE_DURATION_SECONDS`   | no       | Session duration to request. Omitted by default (role default).   |
 | `AWS_REGION`                  | no       | AWS region. Falls back to `AWS_DEFAULT_REGION`, then `us-east-1`. |
 | `AWS_DEFAULT_REGION`          | no       | Fallback region when `AWS_REGION` is not set.                     |
 

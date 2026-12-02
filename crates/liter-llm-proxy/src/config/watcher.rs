@@ -32,6 +32,8 @@ use crate::service_pool::ServicePool;
 ///   [`ServicePool::update_key_limits`]) on every valid reload, so limit
 ///   changes take effect without a process restart (issue #69 only covered
 ///   `KeyStore`; this closes the same gap for `ServicePool`'s limit layers).
+///   `[budget]` limits are not part of this path: they are fixed at startup,
+///   so a `[budget]` change requires a restart.
 /// - `cancel` allows the caller to shut down the watcher gracefully.
 ///
 /// The task logs every reload and error. It never panics — errors are logged
@@ -43,9 +45,24 @@ pub async fn spawn_watcher(
     service_pool: Arc<ServicePool>,
     cancel: CancellationToken,
 ) {
+    drop(spawn_watcher_with_handle(provider, swap, key_store, service_pool, cancel).await);
+}
+
+/// Like [`spawn_watcher`], but returns the spawned task's handle.
+///
+/// [`crate::ProxyServer::into_router`] uses this so the embedder can stop the
+/// watcher through [`crate::BackgroundTasks`]; dropping the handle still
+/// detaches the task, as [`spawn_watcher`] does.
+pub async fn spawn_watcher_with_handle(
+    provider: Arc<dyn ConfigProvider>,
+    swap: Arc<ArcSwap<ProxyConfig>>,
+    key_store: Arc<KeyStore>,
+    service_pool: Arc<ServicePool>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         run_watcher(provider, swap, key_store, service_pool, cancel).await;
-    });
+    })
 }
 
 async fn run_watcher(
@@ -86,8 +103,8 @@ async fn run_watcher(
 ///
 /// The guardrail registry is built once by `ServicePool::from_config` and held
 /// by `Arc` inside every model's `GuardrailLayer` and inside `AppState`, so a
-/// reload cannot swap it — the same is true of `[[models]]` and `[routing]`,
-/// which this watcher also does not rebuild. Guardrails get an explicit
+/// reload cannot swap it — the same is true of `[[models]]`, `[routing]` and
+/// `[budget]`, which this watcher also does not rebuild. Guardrails get an explicit
 /// warning anyway because they are a security control: publishing the new
 /// config silently would leave `config.load().guardrails` describing a set the
 /// proxy is not running, which is the "configured but not enforced" state the

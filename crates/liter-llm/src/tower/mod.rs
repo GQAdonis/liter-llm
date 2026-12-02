@@ -14,7 +14,8 @@
 //! - [`cost::CostTrackingLayer`] / [`cost::CostTrackingService`] — emit
 //!   `gen_ai.usage.cost` tracing span attribute from embedded pricing data.
 //! - [`rate_limit::ModelRateLimitLayer`] / [`rate_limit::ModelRateLimitService`]
-//!   — per-model RPM / TPM rate limiting.
+//!   — per-model RPM / TPM rate limiting that also honours what the provider
+//!   reports about its own limits (`Retry-After` and quota headers).
 //! - [`cache::CacheLayer`] / [`cache::CacheService`] — in-memory response
 //!   caching for non-streaming requests.
 //! - [`cache_negative::NegativeCacheLayer`] / [`cache_negative::NegativeCacheService`]
@@ -119,12 +120,14 @@ pub use crate::vectorstore::OpenDalVectorStore;
 pub use crate::vectorstore::{InMemoryVectorStore, VectorMatch, VectorMetadata, VectorStore};
 
 pub use budget::{
-    BudgetConfig, BudgetDimension, BudgetLayer, BudgetLedger, BudgetLedgerLayer, BudgetLedgerService, BudgetService,
-    BudgetSnapshot, BudgetState, BudgetVerdict, CostCheckContext, CostRecordContext, DimensionLimits, Enforcement,
-    InMemoryBudgetLedger, should_hedge,
+    BudgetConfig, BudgetDimension, BudgetLayer, BudgetLedger, BudgetLedgerLayer, BudgetLedgerService,
+    BudgetMetricsLabels, BudgetService, BudgetSnapshot, BudgetState, BudgetVerdict, CostCheckContext,
+    CostRecordContext, DimensionLimits, Enforcement, InMemoryBudgetLedger, Reservation, ReservationId,
+    UnknownCostPolicy, should_hedge,
 };
 pub use cache::{
-    CacheBackend, CacheConfig, CacheLayer, CacheMetadata, CacheService, CacheStore, CachedResponse, InMemoryStore,
+    CacheBackend, CacheConfig, CacheLayer, CacheMetadata, CacheService, CacheStateLayer, CacheStateService, CacheStore,
+    CachedResponse, InMemoryStore, current_cache_is_hit,
 };
 pub use cache_negative::{FixedWindowNegativeCache, NegativeCacheLayer, NegativeCachePolicy, NegativeCacheService};
 #[cfg(feature = "opendal-cache")]
@@ -135,8 +138,8 @@ pub use cache_singleflight::{
     SingleflightService,
 };
 pub use circuit::{CircuitLayer, CircuitPolicy, CircuitService, CircuitState, ExponentialBackoffCircuit};
-pub use cooldown::{CooldownLayer, CooldownService};
-pub use cost::{CostTrackingLayer, CostTrackingService};
+pub use cooldown::{CooldownLayer, CooldownService, DEFAULT_MAX_COOLDOWN};
+pub use cost::{CostTrackingLayer, CostTrackingService, SourcedCostTrackingLayer, observe_stream_usage};
 pub use fallback::{FallbackLayer, FallbackService};
 pub use fallback_chain::{DefaultRetryPolicy, FallbackChainLayer, FallbackChainService, RetryClass, RetryPolicy};
 pub use guardrail::{GuardrailLayer, GuardrailService, TENANT_ID_METADATA_KEY};
@@ -161,8 +164,9 @@ pub use idempotency::{
 pub use in_flight::{InFlightLimitConfig, InFlightLimitLayer, InFlightLimitService};
 pub use metrics::{MetricsLayer, MetricsService};
 pub use rate_limit::{
-    CostRateLimitConfig, CostRateLimitLayer, CostRateLimitService, ModelRateLimitLayer, ModelRateLimitService,
-    RateLimitConfig,
+    CostRateLimitConfig, CostRateLimitLayer, CostRateLimitService, InMemoryRateLimitStore, ModelRateLimitLayer,
+    ModelRateLimitService, ProviderQuota, RateLimitConfig, RateLimitDecision, RateLimitExceeded, RateLimitLimits,
+    RateLimitStore, RateLimitStoreError, assert_rate_limit_store_contract, observe_provider_headers,
 };
 pub use route_classify::{
     CascadeClassifier, ClassifierVerdictCache, ClassifyContext, EmbeddingSimilarityClassifier, IntentPrototype,

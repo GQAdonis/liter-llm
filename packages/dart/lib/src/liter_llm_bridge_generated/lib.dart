@@ -9,9 +9,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'lib.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `item`, `try_convert_assistant_content_from_core`, `try_convert_assistant_part_from_core`, `try_convert_auth_header_format_from_core`, `try_convert_auth_type_from_core`, `try_convert_batch_status_from_core`, `try_convert_cache_backend_from_core`, `try_convert_content_part_from_core`, `try_convert_embedding_content_part_from_core`, `try_convert_embedding_format_from_core`, `try_convert_embedding_input_from_core`, `try_convert_enforcement_from_core`, `try_convert_file_purpose_from_core`, `try_convert_finish_reason_from_core`, `try_convert_image_detail_from_core`, `try_convert_message_from_core`, `try_convert_modality_from_core`, `try_convert_moderation_input_from_core`, `try_convert_ocr_document_from_core`, `try_convert_reasoning_effort_from_core`, `try_convert_refresh_outcome_from_core`, `try_convert_rerank_document_from_core`, `try_convert_response_format_from_core`, `try_convert_stop_sequence_from_core`, `try_convert_stream_format_from_core`, `try_convert_tool_choice_from_core`, `try_convert_tool_choice_mode_from_core`, `try_convert_tool_type_from_core`, `try_convert_user_content_from_core`
+// These functions are ignored because they are not marked as `pub`: `item`, `try_convert_assistant_content_from_core`, `try_convert_assistant_part_from_core`, `try_convert_auth_header_format_from_core`, `try_convert_auth_type_from_core`, `try_convert_batch_status_from_core`, `try_convert_cache_backend_from_core`, `try_convert_cache_ttl_from_core`, `try_convert_cache_type_from_core`, `try_convert_content_part_from_core`, `try_convert_embedding_content_part_from_core`, `try_convert_embedding_format_from_core`, `try_convert_embedding_input_from_core`, `try_convert_enforcement_from_core`, `try_convert_file_purpose_from_core`, `try_convert_finish_reason_from_core`, `try_convert_image_detail_from_core`, `try_convert_message_from_core`, `try_convert_modality_from_core`, `try_convert_moderation_input_from_core`, `try_convert_ocr_document_from_core`, `try_convert_reasoning_effort_from_core`, `try_convert_refresh_outcome_from_core`, `try_convert_rerank_document_from_core`, `try_convert_response_format_from_core`, `try_convert_stop_sequence_from_core`, `try_convert_stream_format_from_core`, `try_convert_tool_choice_from_core`, `try_convert_tool_choice_mode_from_core`, `try_convert_tool_type_from_core`, `try_convert_user_content_from_core`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `IntentPrototype`, `SingleflightResult`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`, `try_from`
 
 /// Create a client from binding-friendly options.
 ///
@@ -93,8 +93,8 @@ Future<DecodedDataUrl?> decodeDataUrl({required String url}) =>
 ///
 /// **Errors:**
 ///
-/// Returns an error if the config is invalid (empty name, empty base_url, or
-/// no model prefixes).
+/// Returns an error if the config is invalid (empty name, empty base_url, no
+/// model prefixes, or an invalid API-key header name).
 Future<void> registerCustomProvider({required CustomProviderConfig config}) =>
     RustLib.instance.api.crateRegisterCustomProvider(config: config);
 
@@ -119,6 +119,23 @@ Future<bool> unregisterCustomProvider({required String name}) =>
 /// sentinel so callers never need to handle `Option`.
 Future<ProviderCapabilities> capabilities({required String providerName}) =>
     RustLib.instance.api.crateCapabilities(providerName: providerName);
+
+/// Check that `tools` are representable for `provider` without sending a request.
+///
+/// Runs the tool-name rule and the schema adapter of the provider's dialect, so a schema the
+/// request transform would reject fails here with the same `BadRequest`. `provider` is a provider
+/// or routing name, such as `"openai"`, `"anthropic"`, `"bedrock"`, `"gemini"`, `"vertex_ai"`,
+/// `"cohere"`, `"mistral"` or `"ollama"`. A name this library does not know is checked as
+/// OpenAI-compatible. Vertex AI is checked as Gemini, because the model is not known here; a
+/// Claude model on Vertex AI takes the Anthropic schema unchanged anyway.
+///
+/// **Errors:**
+///
+/// A `BadRequest` naming the tool and the rule or keyword it breaks.
+Future<void> validateTools({
+  required String provider,
+  required List<ChatCompletionTool> tools,
+}) => RustLib.instance.api.crateValidateTools(provider: provider, tools: tools);
 
 /// Return all provider configs from the registry.
 ///
@@ -299,9 +316,12 @@ Future<void> clearCatalogOverlay() =>
 Future<RefreshOutcome> refreshCatalog({required CatalogRefreshConfig config}) =>
     RustLib.instance.api.crateRefreshCatalog(config: config);
 
-/// Remove all guardrails from the global registry.
+/// Deprecated: remove all guardrails from the process-global registry.
 ///
-/// Primarily useful in tests to reset state between test cases.
+/// Guardrail enforcement never reads this registry. Rust callers should pass a
+/// `GuardrailRegistry` to
+/// `with_registry` instead. Language
+/// bindings expose no replacement because they cannot construct a registry.
 ///
 /// If the lock was poisoned by a panicking guardrail on a previous access,
 /// the poisoned state is recovered rather than propagating the panic.
@@ -315,8 +335,10 @@ Future<void> clear() => RustLib.instance.api.crateClear();
 ///
 /// **Errors:**
 ///
-/// Returns `LiterLlmError.BadRequest` if the tokenizer cannot be loaded
-/// (e.g. network failure on first use) or if tokenization itself fails.
+/// Returns `LiterLlmError.Network` if the tokenizer cannot be loaded from
+/// HuggingFace Hub (e.g. a network failure on first use),
+/// `LiterLlmError.InternalError` if a tokenizer cache lock is poisoned, or
+/// `LiterLlmError.BadRequest` if the text cannot be tokenized.
 Future<PlatformInt64> countTokens({
   required String model,
   required String text,
@@ -331,8 +353,9 @@ Future<PlatformInt64> countTokens({
 ///
 /// **Errors:**
 ///
-/// Returns `LiterLlmError.BadRequest` if the tokenizer cannot be loaded or
-/// if tokenization fails for any message.
+/// Returns `LiterLlmError.Network` if the tokenizer cannot be loaded,
+/// `LiterLlmError.InternalError` if a tokenizer cache lock is poisoned, or
+/// `LiterLlmError.BadRequest` if tokenization fails for any message.
 Future<PlatformInt64> countRequestTokens({
   required String model,
   required ChatCompletionRequest req,
@@ -400,6 +423,9 @@ Future<SystemMessage> createSystemMessageFromJson({required String json}) =>
 Future<UserMessage> createUserMessageFromJson({required String json}) =>
     RustLib.instance.api.crateCreateUserMessageFromJson(json: json);
 
+Future<CacheControl> createCacheControlFromJson({required String json}) =>
+    RustLib.instance.api.crateCreateCacheControlFromJson(json: json);
+
 Future<ImageUrl> createImageUrlFromJson({required String json}) =>
     RustLib.instance.api.crateCreateImageUrlFromJson(json: json);
 
@@ -433,6 +459,12 @@ Future<FunctionDefinition> createFunctionDefinitionFromJson({
 
 Future<ThinkingBlock> createThinkingBlockFromJson({required String json}) =>
     RustLib.instance.api.crateCreateThinkingBlockFromJson(json: json);
+
+Future<ServerToolBlock> createServerToolBlockFromJson({required String json}) =>
+    RustLib.instance.api.crateCreateServerToolBlockFromJson(json: json);
+
+Future<CitationEntry> createCitationEntryFromJson({required String json}) =>
+    RustLib.instance.api.crateCreateCitationEntryFromJson(json: json);
 
 Future<ToolCall> createToolCallFromJson({required String json}) =>
     RustLib.instance.api.crateCreateToolCallFromJson(json: json);
@@ -734,6 +766,12 @@ Future<Message> createMessageFromJson({required String json}) =>
 Future<UserContent> createUserContentFromJson({required String json}) =>
     RustLib.instance.api.crateCreateUserContentFromJson(json: json);
 
+Future<CacheType> createCacheTypeFromJson({required String json}) =>
+    RustLib.instance.api.crateCreateCacheTypeFromJson(json: json);
+
+Future<CacheTtl> createCacheTtlFromJson({required String json}) =>
+    RustLib.instance.api.crateCreateCacheTtlFromJson(json: json);
+
 Future<ContentPart> createContentPartFromJson({required String json}) =>
     RustLib.instance.api.crateCreateContentPartFromJson(json: json);
 
@@ -954,6 +992,32 @@ class AssistantMessage {
   /// back at its `index` in the turn. Other providers never receive them.
   final List<ThinkingBlock>? thinkingBlocks;
 
+  /// Gemini 3 `thoughtSignature`s that the provider requires back unchanged: one
+  /// entry per [`Self::tool_calls`] item, in order, with an empty string for a call
+  /// that carried none.
+  ///
+  /// Leave them on the message when you send the turn back: Gemini rejects a replayed
+  /// function-call turn whose part lost its signature. A streaming reply carries each
+  /// signature on the streamed tool call's thought-signature field instead. Other
+  /// providers never receive them.
+  final List<String>? thoughtSignatures;
+
+  /// Blocks of a turn that Anthropic's hosted tools produced: `server_tool_use` blocks
+  /// and their results (`web_search_tool_result`, `code_execution_tool_result`, ...).
+  ///
+  /// A hosted tool runs on Anthropic's side, so these are not `tool_calls`: they are kept
+  /// here verbatim and sent back unchanged on the next turn, as Anthropic requires. Each
+  /// block goes back at its `index` in the turn, or where its offsets put it. Other
+  /// providers never receive them.
+  final List<ServerToolBlock>? serverToolBlocks;
+
+  /// Citations of the turn's text, in the order the provider returned them.
+  ///
+  /// Anthropic emits these on text blocks, or as `citations_delta` events in a stream.
+  /// Each entry carries the provider's citation as compact JSON text and the offset of
+  /// the text block it belongs to; the Anthropic request puts it back on that block.
+  final List<CitationEntry>? citations;
+
   const AssistantMessage({
     this.content,
     this.name,
@@ -962,6 +1026,9 @@ class AssistantMessage {
     this.functionCall,
     this.reasoningContent,
     this.thinkingBlocks,
+    this.thoughtSignatures,
+    this.serverToolBlocks,
+    this.citations,
   });
 
   @override
@@ -972,7 +1039,10 @@ class AssistantMessage {
       refusal.hashCode ^
       functionCall.hashCode ^
       reasoningContent.hashCode ^
-      thinkingBlocks.hashCode;
+      thinkingBlocks.hashCode ^
+      thoughtSignatures.hashCode ^
+      serverToolBlocks.hashCode ^
+      citations.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -985,7 +1055,10 @@ class AssistantMessage {
           refusal == other.refusal &&
           functionCall == other.functionCall &&
           reasoningContent == other.reasoningContent &&
-          thinkingBlocks == other.thinkingBlocks;
+          thinkingBlocks == other.thinkingBlocks &&
+          thoughtSignatures == other.thoughtSignatures &&
+          serverToolBlocks == other.serverToolBlocks &&
+          citations == other.citations;
 }
 
 @freezed
@@ -1453,6 +1526,63 @@ class CacheConfig {
           maxEntries == other.maxEntries &&
           ttl == other.ttl &&
           backend == other.backend;
+}
+
+/// Prompt-cache breakpoint: the prefix up to and including the marked block is
+/// cached by providers that support prompt caching.
+///
+/// Set it on a [`ContentPart`], a [`SystemMessage`] or a [`ChatCompletionTool`].
+/// Anthropic reads it on each of those; providers without prompt caching drop it
+/// from the outgoing request.
+///
+/// The carrier fields on [`SystemMessage`] and [`ChatCompletionTool`] are marked
+/// `alef(skip)`: alef 0.132.8 emits a mismatched keyword for this serde-renamed
+/// enum field on a converted struct, which fails the generated Python type check.
+/// [`ContentPart`] carries it in every binding; the other two carriers are Rust-only
+/// in the bindings that honour the skip.
+///
+/// # Example
+///
+/// ```
+/// use liter_llm::types::{CacheControl, CacheTtl, ContentPart};
+///
+/// let part = ContentPart::text("Long, reused instructions")
+///     .with_cache_control(CacheControl::ephemeral_for(CacheTtl::OneHour));
+/// ```
+class CacheControl {
+  /// Cache type. `ephemeral` is the only value providers define today.
+  final CacheType cacheType;
+
+  /// How long the cached prefix stays available, when the provider accepts one.
+  final CacheTtl? ttl;
+
+  const CacheControl({required this.cacheType, this.ttl});
+
+  @override
+  int get hashCode => cacheType.hashCode ^ ttl.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CacheControl &&
+          runtimeType == other.runtimeType &&
+          cacheType == other.cacheType &&
+          ttl == other.ttl;
+}
+
+/// Lifetime of a cached prompt prefix.
+enum CacheTtl {
+  /// Five minutes.
+  fiveMinutes,
+
+  /// One hour.
+  oneHour,
+}
+
+/// The cache type discriminator; `ephemeral` is the only value in use.
+enum CacheType {
+  /// The cache entry expires after its lifetime.
+  ephemeral,
 }
 
 /// Provenance for the active model catalog.
@@ -1994,7 +2124,8 @@ class ChatCompletionRequest {
 
 /// Chat completion response from the API.
 class ChatCompletionResponse {
-  /// Unique identifier for this response.
+  /// Unique identifier for this response; empty when the server omits it, in
+  /// which case it is not unique across responses.
   final String id;
 
   /// Always `"chat.completion"` from OpenAI-compatible APIs.  Stored as a
@@ -2139,6 +2270,35 @@ enum CircuitState {
   halfOpen,
 }
 
+/// One citation of the turn's text, with the text block it belongs to.
+///
+/// Anthropic requires a web search citation's `encrypted_index` back in later turns, so the
+/// block a citation was returned on is kept with it.
+class CitationEntry {
+  /// The citation as the provider returned it, as compact JSON text.
+  final String? citation;
+
+  /// UTF-8 byte offset in the turn's `content` of the text block the citation belongs to.
+  ///
+  /// A reply without streaming records the end of that block. A raw stream chunk leaves
+  /// this unset; `ChatStreamAccumulator` fills it with the text streamed
+  /// before the citation.
+  final PlatformInt64? textOffset;
+
+  const CitationEntry({this.citation, this.textOffset});
+
+  @override
+  int get hashCode => citation.hashCode ^ textOffset.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CitationEntry &&
+          runtimeType == other.runtimeType &&
+          citation == other.citation &&
+          textOffset == other.textOffset;
+}
+
 /// Binding-friendly options for constructing a client without an unbounded response body.
 class ClientOptions {
   /// Provider API key; an empty value omits the authentication header.
@@ -2232,19 +2392,36 @@ sealed class ContentPart with _$ContentPart {
   const ContentPart._();
 
   /// Plain text.
-  const factory ContentPart.text({required String text}) = ContentPart_Text;
+  const factory ContentPart.text({
+    required String text,
+
+    /// Prompt-cache breakpoint after this part.
+    CacheControl? cacheControl,
+  }) = ContentPart_Text;
 
   /// Image identified by URL (with optional detail level).
-  const factory ContentPart.imageUrl({required ImageUrl imageUrl}) =
-      ContentPart_ImageUrl;
+  const factory ContentPart.imageUrl({
+    required ImageUrl imageUrl,
+
+    /// Prompt-cache breakpoint after this part.
+    CacheControl? cacheControl,
+  }) = ContentPart_ImageUrl;
 
   /// Document file (PDF, CSV, etc.) as base64 or URL.
-  const factory ContentPart.document({required DocumentContent document}) =
-      ContentPart_Document;
+  const factory ContentPart.document({
+    required DocumentContent document,
+
+    /// Prompt-cache breakpoint after this part.
+    CacheControl? cacheControl,
+  }) = ContentPart_Document;
 
   /// Audio input as base64.
-  const factory ContentPart.inputAudio({required AudioContent inputAudio}) =
-      ContentPart_InputAudio;
+  const factory ContentPart.inputAudio({
+    required AudioContent inputAudio,
+
+    /// Prompt-cache breakpoint after this part.
+    CacheControl? cacheControl,
+  }) = ContentPart_InputAudio;
 }
 
 /// Request to create a batch job.
@@ -2880,7 +3057,7 @@ class EmbeddingResponse {
   /// List of embeddings.
   final List<EmbeddingObject> data;
 
-  /// Model used to generate embeddings.
+  /// Model used to generate embeddings; empty when the server omits it.
   final String model;
 
   /// Token usage (input tokens only; embeddings have zero output tokens).
@@ -5154,6 +5331,60 @@ class SearchResult {
           date == other.date;
 }
 
+/// A block a provider ran on its own side (a hosted tool), kept for the next turn.
+///
+/// In a stream, each [server tool block fragment](crate::types::StreamDelta::server_tool_blocks)
+/// is a fragment: an opening or whole block carries the block, and the input of a streamed
+/// `server_tool_use` block follows as [fragment strings](crate::types::ServerToolBlock::partial_json)
+/// to append. The Rust `ChatStreamAccumulator` merges them.
+class ServerToolBlock {
+  /// The content block as the provider returned it. It is the compact JSON text of the
+  /// block; the Anthropic request puts the block itself back.
+  final String? block;
+
+  /// Part of the `input` JSON of a streamed `server_tool_use` block, appended in order.
+  final String? partialJson;
+
+  /// Position of the block among the content blocks of the provider's turn.
+  final PlatformInt64? index;
+
+  /// UTF-8 bytes of the turn's text `content` that come before the block. With
+  /// `tool_call_offset`, it puts the block back between the right text and tool calls.
+  /// Replies without streaming set both, and so does the Rust
+  /// `ChatStreamAccumulator`.
+  final PlatformInt64? textOffset;
+
+  /// Number of the turn's `tool_calls` that come before the block (see `text_offset`).
+  final PlatformInt64? toolCallOffset;
+
+  const ServerToolBlock({
+    this.block,
+    this.partialJson,
+    this.index,
+    this.textOffset,
+    this.toolCallOffset,
+  });
+
+  @override
+  int get hashCode =>
+      block.hashCode ^
+      partialJson.hashCode ^
+      index.hashCode ^
+      textOffset.hashCode ^
+      toolCallOffset.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ServerToolBlock &&
+          runtimeType == other.runtimeType &&
+          block == other.block &&
+          partialJson == other.partialJson &&
+          index == other.index &&
+          textOffset == other.textOffset &&
+          toolCallOffset == other.toolCallOffset;
+}
+
 /// Name of the specific function to invoke.
 class SpecificFunction {
   /// Function name.
@@ -5264,6 +5495,19 @@ class StreamDelta {
   /// `thinking_blocks` of the turn.
   final List<ThinkingBlock>? thinkingBlocks;
 
+  /// Fragments of blocks a provider ran on its own side (Anthropic `server_tool_use`
+  /// and its results). Merge them by `index` as `ServerToolBlock`
+  /// describes (in Rust, with `ChatStreamAccumulator`), and set the merged
+  /// blocks as [the turn's server tool blocks](crate::types::AssistantMessage::server_tool_blocks).
+  /// When merging by hand, parse the fragment strings into the block's `input` once the
+  /// stream ends, as the accumulator does.
+  final List<ServerToolBlock>? serverToolBlocks;
+
+  /// Citations returned in this chunk, in order. Each entry carries the citation as
+  /// compact JSON text; `ChatStreamAccumulator` records its text block
+  /// offset.
+  final List<CitationEntry>? citations;
+
   const StreamDelta({
     this.role,
     this.content,
@@ -5272,6 +5516,8 @@ class StreamDelta {
     this.refusal,
     this.reasoningContent,
     this.thinkingBlocks,
+    this.serverToolBlocks,
+    this.citations,
   });
 
   @override
@@ -5282,7 +5528,9 @@ class StreamDelta {
       functionCall.hashCode ^
       refusal.hashCode ^
       reasoningContent.hashCode ^
-      thinkingBlocks.hashCode;
+      thinkingBlocks.hashCode ^
+      serverToolBlocks.hashCode ^
+      citations.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -5295,7 +5543,9 @@ class StreamDelta {
           functionCall == other.functionCall &&
           refusal == other.refusal &&
           reasoningContent == other.reasoningContent &&
-          thinkingBlocks == other.thinkingBlocks;
+          thinkingBlocks == other.thinkingBlocks &&
+          serverToolBlocks == other.serverToolBlocks &&
+          citations == other.citations;
 }
 
 /// The streaming wire format a provider uses for its response stream.
@@ -5357,6 +5607,10 @@ class StreamOptions {
 }
 
 /// A streaming tool call being built incrementally.
+///
+/// Deserialized through [`StreamToolCallWire`] so a fragment without an `index` decodes as
+/// zero without a field-level `#[serde(default)]`: alef reads that attribute as an optional
+/// binding field, which would turn the Java `int` into a nullable `Integer`.
 class StreamToolCall {
   /// Index of this tool call in the tool_calls array.
   final PlatformInt64 index;
@@ -5370,16 +5624,26 @@ class StreamToolCall {
   /// Partial function name and arguments.
   final StreamFunctionCall? function;
 
+  /// Provider-specific signature that must go back with the call on the next turn
+  /// (Gemini `thoughtSignature`). Merge it into the matching entry of the assistant
+  /// message's thought-signature list.
+  final String? thoughtSignature;
+
   const StreamToolCall({
     required this.index,
     this.id,
     this.callType,
     this.function,
+    this.thoughtSignature,
   });
 
   @override
   int get hashCode =>
-      index.hashCode ^ id.hashCode ^ callType.hashCode ^ function.hashCode;
+      index.hashCode ^
+      id.hashCode ^
+      callType.hashCode ^
+      function.hashCode ^
+      thoughtSignature.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -5389,7 +5653,8 @@ class StreamToolCall {
           index == other.index &&
           id == other.id &&
           callType == other.callType &&
-          function == other.function;
+          function == other.function &&
+          thoughtSignature == other.thoughtSignature;
 }
 
 /// System message guiding model behavior for the entire conversation.
@@ -5556,14 +5821,23 @@ class ToolMessage {
   /// Optional tool/function name.
   final String? name;
 
+  /// Whether the tool call failed.
+  ///
+  /// Providers with a distinct error status for tool results (Anthropic,
+  /// Bedrock) send it as such; the client drops it from the request sent to
+  /// the others.
+  final bool? isError;
+
   const ToolMessage({
     required this.content,
     required this.toolCallId,
     this.name,
+    this.isError,
   });
 
   @override
-  int get hashCode => content.hashCode ^ toolCallId.hashCode ^ name.hashCode;
+  int get hashCode =>
+      content.hashCode ^ toolCallId.hashCode ^ name.hashCode ^ isError.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -5572,7 +5846,8 @@ class ToolMessage {
           runtimeType == other.runtimeType &&
           content == other.content &&
           toolCallId == other.toolCallId &&
-          name == other.name;
+          name == other.name &&
+          isError == other.isError;
 }
 
 /// The type discriminator for tool/tool-call objects.

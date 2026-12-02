@@ -29,19 +29,22 @@ pub(crate) enum ChatStreamProtocol {
 /// `parse_event` maps one SSE data payload to a chunk; terminal evidence is
 /// judged on the raw payload, independently of what the parser keeps.
 pub(crate) async fn post_chat_stream<P>(
-    client: &reqwest::Client,
+    transport: &dyn super::transport::HttpTransport,
     request: StreamingPost<'_>,
     protocol: ChatStreamProtocol,
-    provider_name: String,
+    provider_name: Option<String>,
     parse_event: P,
     options: ResponseReadOptions<'_>,
 ) -> Result<crate::client::BoxStream<'static, Result<ChatCompletionChunk>>>
 where
     P: Fn(&str) -> Result<Option<ChatCompletionChunk>> + Send + 'static,
 {
-    let response = request.send(client, options).await?;
+    let response = request.send(transport, options).await?;
+    // ~keep The per-attempt timeout lives above the transport (`http::deadline`); for a stream it
+    // ~keep bounds the gap between reads, as upstream's `post_stream_framed` does.
+    let inner = super::deadline::idle_timeout(response.into_body(), options.timeout);
     Ok(Box::pin(ChatSseParser {
-        inner: response.bytes_stream(),
+        inner,
         decoder: SseDecoder::default(),
         parse_event,
         protocol,
@@ -59,7 +62,7 @@ pin_project! {
         decoder: SseDecoder,
         parse_event: P,
         protocol: ChatStreamProtocol,
-        provider_name: String,
+        provider_name: Option<String>,
         terminal: bool,
         // ~keep OpenAI-compatible only: a chunk carried a finish reason (upstream #356). It does
         // ~keep not end the stream, because a usage chunk may follow it before `[DONE]`.
@@ -76,7 +79,7 @@ fn failure(message: &str) -> LiterLlmError {
 
 impl<S, P> Stream for ChatSseParser<S, P>
 where
-    S: Stream<Item = std::result::Result<Bytes, reqwest::Error>>,
+    S: Stream<Item = Result<Bytes>>,
     P: Fn(&str) -> Result<Option<ChatCompletionChunk>>,
 {
     type Item = Result<ChatCompletionChunk>;
@@ -170,7 +173,7 @@ where
                 }
                 Poll::Ready(Some(Err(error))) => {
                     *this.done = true;
-                    return Poll::Ready(Some(Err(error.into())));
+                    return Poll::Ready(Some(Err(error)));
                 }
                 Poll::Ready(None) => {
                     *this.done = true;
@@ -182,13 +185,17 @@ where
                     return if complete {
                         Poll::Ready(None)
                     } else {
-                        Poll::Ready(Some(Err(LiterLlmError::Streaming {
-                            message: format!(
-                                "{} stream ended before its final event; the response is incomplete \
-                                 (no selected protocol terminal evidence)",
-                                this.provider_name
+                        // ~keep A provider with a required final event names itself, as
+                        // ~keep upstream's provider wrapper does; other streams keep the
+                        // ~keep generic reader text (upstream `http::streaming`).
+                        let message = match this.provider_name {
+                            Some(name) => format!(
+                                "{name} stream ended before its final event; the response is incomplete \
+                                 (no selected protocol terminal evidence)"
                             ),
-                        })))
+                            None => "SSE stream ended before its final event; the response is incomplete".to_owned(),
+                        };
+                        Poll::Ready(Some(Err(LiterLlmError::Streaming { message })))
                     };
                 }
                 Poll::Pending => return Poll::Pending,

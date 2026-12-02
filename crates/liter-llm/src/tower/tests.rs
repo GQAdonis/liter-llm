@@ -73,16 +73,19 @@ impl LiterLlmErrorKind {
             Self::RateLimited { message } => LiterLlmError::RateLimited {
                 message: message.clone(),
                 retry_after: None,
+                upstream: None,
             },
             Self::ServiceUnavailable { message } => LiterLlmError::ServiceUnavailable {
                 message: message.clone(),
                 status: 503,
                 retry_after: None,
+                upstream: None,
             },
             Self::Timeout => LiterLlmError::Timeout,
             Self::Authentication { message } => LiterLlmError::BadRequest {
                 message: message.clone(),
                 status: 400,
+                upstream: None,
             },
         }
     }
@@ -155,6 +158,9 @@ fn make_chat_response(model: &str) -> ChatCompletionResponse {
                 function_call: None,
                 reasoning_content: None,
                 thinking_blocks: None,
+                thought_signatures: None,
+                server_tool_blocks: None,
+                citations: None,
             },
             finish_reason: Some(FinishReason::Stop),
             logprobs: None,
@@ -289,6 +295,7 @@ fn chat_req(model: &str) -> ChatCompletionRequest {
         messages: vec![Message::System(SystemMessage {
             content: "test".into(),
             name: None,
+            cache_control: None,
         })],
         ..Default::default()
     }
@@ -548,5 +555,101 @@ async fn router_fallback_stops_on_non_transient_error() {
         ok_counter.call_count.load(Ordering::SeqCst),
         0,
         "second deployment must not be called after a non-transient error"
+    );
+}
+
+/// Guards against a tower layer regressing to a cost path that ignores
+/// cache-write pricing: every USD computation under `src/tower` must call
+/// `cost::usage_cost` or its per-client `cost::usage_cost_with_source` variant.
+///
+/// The needles are `concat!`-built so this test's own source does not count as
+/// a match. Comment lines are skipped so documentation links do not trip it.
+#[test]
+fn tower_cost_paths_route_through_the_shared_helper() {
+    fn collect_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries = std::fs::read_dir(dir).expect("tower sources must be readable");
+        for entry in entries {
+            let path = entry.expect("directory entry must be readable").path();
+            if path.is_dir() {
+                collect_sources(&path, out);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let forbidden = concat!("completion", "_cost");
+    let required = concat!("usage", "_cost");
+    let expected_sites = [
+        "tower/cost.rs",
+        "tower/hooks.rs",
+        "tower/budget.rs",
+        "tower/budget/ledger_service.rs",
+        "tower/rate_limit/mod.rs",
+        "tower/router.rs",
+    ];
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tower");
+    let mut sources = Vec::new();
+    collect_sources(&root, &mut sources);
+    assert!(!sources.is_empty(), "source scan must examine at least one file");
+
+    let mut direct_calls = Vec::new();
+    let mut usage_cost_files = Vec::new();
+    for path in &sources {
+        let source = std::fs::read_to_string(path).expect("tower source must be readable");
+        let mut calls_usage_cost = false;
+        for (index, line) in source.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or_default();
+            if code.contains(forbidden) {
+                direct_calls.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
+            }
+            calls_usage_cost |= code.contains(required);
+        }
+        if calls_usage_cost {
+            usage_cost_files.push(path.clone());
+        }
+    }
+
+    assert!(
+        direct_calls.is_empty(),
+        "tower cost paths must call cost::usage_cost only; direct price helpers found:\n{}",
+        direct_calls.join("\n")
+    );
+
+    let missing: Vec<&str> = expected_sites
+        .iter()
+        .copied()
+        .filter(|site| {
+            !usage_cost_files
+                .iter()
+                .any(|path| path.ends_with(std::path::Path::new(site)))
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "these tower cost sites do not call cost::usage_cost: {missing:?}"
+    );
+}
+
+#[test]
+fn options_travel_on_the_request_and_the_idempotency_key_keeps_its_slot() {
+    use crate::CallOptions;
+
+    let request = LlmRequest::Chat(chat_req("gpt-4"))
+        .with_options(
+            CallOptions::new()
+                .with_header("x-call", "1")
+                .with_idempotency_key("req-1"),
+        )
+        .with_options(CallOptions::new().with_header("x-later", "2"));
+
+    assert_eq!(request.idempotency_key.as_deref(), Some("req-1"));
+    let options = request.options().expect("the later options replace the first set");
+    assert_eq!(options.headers(), [("x-later".to_owned(), "2".to_owned())]);
+    assert_eq!(
+        options.idempotency_key(),
+        None,
+        "the key must not be stored twice; it lives in idempotency_key"
     );
 }

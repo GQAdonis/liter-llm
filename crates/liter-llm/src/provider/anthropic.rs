@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use serde_json::Value;
 
 use crate::error::Result;
-use crate::provider::Provider;
+use crate::provider::{Endpoint, NO_OPENAI_COMPAT_ROUTE, Provider};
 use crate::types::ChatCompletionChunk;
 
 pub(super) mod replay;
@@ -20,21 +20,17 @@ static ANTHROPIC_EXTRA_HEADERS: &[(&str, &str)] = &[("anthropic-version", "2023-
 /// Anthropic requires this field; OpenAI makes it optional.
 const DEFAULT_MAX_TOKENS: u64 = 4096;
 
-/// Known Anthropic hosted tool type names that require beta headers.
+/// Known Anthropic hosted tool type names.
 const HOSTED_TOOL_TYPES: &[&str] = &[
     "computer_20241022",
-    "computer_use_20250124",
+    "computer_20250124",
     "web_search_20250305",
     "code_execution_20250522",
 ];
 
 /// Anthropic beta header values for hosted tool features.
 const BETA_COMPUTER_USE: &str = "computer-use-2025-01-24";
-const BETA_WEB_SEARCH: &str = "web-search-2025-03-05";
 const BETA_CODE_EXECUTION: &str = "code-execution-2025-05-22";
-const BETA_THINKING: &str = "thinking-2025-04-14";
-const BETA_PROMPT_CACHING: &str = "prompt-caching-2024-07-31";
-const BETA_PDFS: &str = "pdfs-2024-09-25";
 
 /// Anthropic provider (Claude model family).
 ///
@@ -98,6 +94,12 @@ impl Provider for AnthropicProvider {
         "anthropic"
     }
 
+    /// Anthropic's native API has no OpenAI batch, files or responses route. Its Files API
+    /// returns a different shape and its batch API takes a different body, neither mapped yet.
+    fn unrouted_endpoints(&self) -> &[Endpoint] {
+        NO_OPENAI_COMPAT_ROUTE
+    }
+
     fn base_url(&self) -> &str {
         &self.base_url
     }
@@ -117,29 +119,20 @@ impl Provider for AnthropicProvider {
 
     /// Compute request-dependent beta headers based on the request body.
     ///
-    /// Inspects the body for features that require Anthropic beta headers:
-    /// - `thinking.type` is `enabled` -> `anthropic-beta: thinking-2025-04-14`
-    /// - Hosted tools (computer_use, web_search, code_execution) -> appropriate betas
+    /// Inspects the body for features that still require an Anthropic beta header:
+    /// - Hosted tools (computer use, code execution) -> the matching beta
     ///
+    /// Prompt caching, PDF documents and thinking are generally available and send no beta.
     /// Multiple betas are combined with comma separator.
     fn dynamic_headers(&self, body: &serde_json::Value) -> Vec<(String, String)> {
         let mut betas: Vec<&str> = Vec::new();
-
-        // ~keep Adaptive and `between_tools` thinking are generally available; only the
-        // ~keep extended-thinking budget (`enabled`) keeps the beta header it was sent with.
-        if body.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled") {
-            betas.push(BETA_THINKING);
-        }
 
         if let Some(tools) = body.get("tools").and_then(|t| t.as_array()) {
             for tool in tools {
                 let tool_type = tool.get("type").and_then(|t| t.as_str()).unwrap_or("");
                 match tool_type {
-                    "computer_20241022" | "computer_use_20250124" if !betas.contains(&BETA_COMPUTER_USE) => {
+                    "computer_20241022" | "computer_20250124" if !betas.contains(&BETA_COMPUTER_USE) => {
                         betas.push(BETA_COMPUTER_USE);
-                    }
-                    "web_search_20250305" if !betas.contains(&BETA_WEB_SEARCH) => {
-                        betas.push(BETA_WEB_SEARCH);
                     }
                     "code_execution_20250522" if !betas.contains(&BETA_CODE_EXECUTION) => {
                         betas.push(BETA_CODE_EXECUTION);
@@ -147,14 +140,6 @@ impl Provider for AnthropicProvider {
                     _ => {}
                 }
             }
-        }
-
-        if body_contains_cache_control(body) && !betas.contains(&BETA_PROMPT_CACHING) {
-            betas.push(BETA_PROMPT_CACHING);
-        }
-
-        if body_contains_document_block(body) && !betas.contains(&BETA_PDFS) {
-            betas.push(BETA_PDFS);
         }
 
         if betas.is_empty() {
@@ -169,6 +154,14 @@ impl Provider for AnthropicProvider {
     }
 
     fn accepts_thinking_blocks(&self) -> bool {
+        true
+    }
+
+    fn accepts_cache_control(&self) -> bool {
+        true
+    }
+
+    fn accepts_tool_result_error(&self) -> bool {
         true
     }
 
@@ -187,10 +180,16 @@ impl Provider for AnthropicProvider {
     /// - System messages extracted to top-level `system` field as content blocks.
     /// - User/assistant messages converted to Anthropic content block arrays.
     /// - Tool messages (role=tool) become user messages with `tool_result` blocks.
+    ///   Text, image and document parts of the result are forwarded as the matching
+    ///   blocks inside `tool_result.content`; an audio part is rejected with a
+    ///   `BadRequest` naming it, because Anthropic has no audio tool-result block.
     /// - Consecutive same-role messages are merged (Anthropic requires alternating roles).
     /// - `max_tokens` defaults to 4096 if not set (Anthropic requires it).
     /// - `stop` renamed to `stop_sequences` and normalised to an array.
     /// - `tool_choice` mapped from OpenAI semantics to Anthropic semantics.
+    /// - `parallel_tool_calls: false` becomes `tool_choice.disable_parallel_tool_use`.
+    /// - `user` becomes `metadata.user_id` (when at most 512 characters), and `service_tier`
+    ///   passes through when Anthropic accepts the value.
     /// - Tools converted from OpenAI `function` wrappers to Anthropic `input_schema` format.
     /// - Unsupported parameters removed: `n`, `presence_penalty`, `frequency_penalty`,
     ///   `logit_bias`, `stream` (the client handles stream separately), `logprobs`,
@@ -226,9 +225,13 @@ impl Provider for AnthropicProvider {
     /// - `content_block_start`: emits empty delta (tool_use: emits tool_call header chunk).
     ///   The tool call `index` is the Anthropic block number. The client renumbers it while it
     ///   reads the stream, so the first tool call of a stream has `index` 0. A `thinking` or
-    ///   `redacted_thinking` block emits its opening `thinking_blocks` fragment.
-    /// - `content_block_delta`: emits text, thinking, or tool input JSON delta. Thinking text
-    ///   and `signature_delta` also emit `thinking_blocks` fragments keyed by block index.
+    ///   `redacted_thinking` block emits its opening `thinking_blocks` fragment. A hosted
+    ///   tool's `server_tool_use` or result block emits a `server_tool_blocks` fragment, not a
+    ///   tool call: the caller never runs it (#535).
+    /// - `content_block_delta`: emits text, thinking, tool input JSON or citation delta.
+    ///   Thinking text and `signature_delta` also emit `thinking_blocks` fragments keyed by
+    ///   block index, and `citations_delta` emits the citation. A hosted tool's input travels
+    ///   as tool argument deltas, which the client moves to its `server_tool_blocks` fragment.
     /// - `message_delta`: emits final chunk with finish_reason and usage.
     /// - `message_stop`: signals end of stream, returns `Ok(None)`.
     /// - `content_block_stop`, `ping`: skipped (returns `Ok(None)` — no content to emit).
@@ -247,6 +250,11 @@ impl Provider for AnthropicProvider {
     fn parse_stream_event(&self, event_data: &str) -> Result<Option<ChatCompletionChunk>> {
         stream::parse_stream_event(event_data)
     }
+
+    /// Every Anthropic stream reports usage in the split `message_start` / `message_delta` form.
+    fn stream_is_anthropic(&self, _model: &str) -> bool {
+        true
+    }
 }
 
 /// Whether `block` is a `thinking` or `redacted_thinking` content block.
@@ -255,6 +263,17 @@ fn is_thinking_block(block: &Value) -> bool {
         block.get("type").and_then(Value::as_str),
         Some("thinking" | "redacted_thinking")
     )
+}
+
+/// Whether `block` came from a hosted tool: a `server_tool_use` block, or one of its
+/// results (`web_search_tool_result`, `code_execution_tool_result`, ...).
+///
+/// Such a block is not a client tool call and must go back to Anthropic unchanged.
+fn is_server_tool_block(block: &Value) -> bool {
+    block
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|block_type| block_type == "server_tool_use" || block_type.ends_with("_tool_result"))
 }
 
 /// The [`ThinkingBlock`](crate::types::ThinkingBlock) fields of an Anthropic content block
@@ -299,45 +318,30 @@ fn is_hosted_tool_type(tool_type: &str) -> bool {
     HOSTED_TOOL_TYPES.contains(&tool_type)
 }
 
-/// Return `true` if any `cache_control` key appears anywhere in the JSON body.
-///
-/// Searches messages, system blocks, and tool definitions recursively.
-fn body_contains_cache_control(body: &Value) -> bool {
-    match body {
-        Value::Object(map) => {
-            if map.contains_key("cache_control") {
-                return true;
-            }
-            map.values().any(body_contains_cache_control)
-        }
-        Value::Array(arr) => arr.iter().any(body_contains_cache_control),
-        _ => false,
-    }
-}
-
-/// Return `true` if the body contains any content block with `"type": "document"`.
-///
-/// Scans the messages array for document content parts (PDF uploads, etc.).
-fn body_contains_document_block(body: &Value) -> bool {
-    body.get("messages").and_then(|m| m.as_array()).is_some_and(|messages| {
-        messages.iter().any(|msg| {
-            msg.get("content").and_then(|c| c.as_array()).is_some_and(|content| {
-                content
-                    .iter()
-                    .any(|part| part.get("type").and_then(|t| t.as_str()) == Some("document"))
-            })
-        })
-    })
-}
-
 /// Map an Anthropic `stop_reason` string to an OpenAI `finish_reason` string.
+///
+/// `model_context_window_exceeded` means the reply was cut short by the context
+/// window, so it maps to `length` rather than looking like a complete `stop`.
+/// `pause_turn` means a server tool turn paused and the caller must send the
+/// turn back, so it maps to `other` rather than ending the caller's loop on a
+/// partial result.
 fn map_stop_reason(stop_reason: &str) -> &'static str {
     match stop_reason {
         "end_turn" | "stop_sequence" => "stop",
         "tool_use" => "tool_calls",
-        "max_tokens" => "length",
+        "max_tokens" | "model_context_window_exceeded" => "length",
         "content_filtered" | "refusal" => "content_filter",
-        _ => "stop",
+        "pause_turn" => {
+            tracing::warn!(
+                "Anthropic stop_reason `pause_turn`: a server tool turn paused and the caller must send the \
+                 turn back to continue; reporting finish_reason `other`"
+            );
+            "other"
+        }
+        unknown => {
+            tracing::warn!("unknown Anthropic stop_reason `{unknown}`; reporting finish_reason `stop`");
+            "stop"
+        }
     }
 }
 
@@ -345,6 +349,12 @@ fn map_stop_reason(stop_reason: &str) -> &'static str {
 mod effort_tests;
 #[cfg(test)]
 mod feature_tests;
+#[cfg(test)]
+mod request_field_tests;
+#[cfg(test)]
+mod server_tool_tests;
+#[cfg(test)]
+mod stop_reason_tests;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]

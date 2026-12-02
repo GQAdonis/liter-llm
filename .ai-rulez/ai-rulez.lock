@@ -2,9 +2,9 @@
 # Refresh it with `ai-rulez lock`; `ai-rulez generate --locked` fails when it is stale.
 
 version = 1
-ai_rulez_version = '5.13.2'
+ai_rulez_version = '5.16.0'
 scope = 'all'
-tree = 'sha256:508a45c23fbdbac1a057225935bca96a52660b2f732dcdd008f1e4ca90dd1db9'
+tree = 'sha256:4091f2165695a0ca232a0e5e32fff3a438498833b210600fd3dc019d9332699f'
 
 [[include]]
 name = 'xberg-bindings'
@@ -213,43 +213,43 @@ digest = 'sha256:5cb87728d1449fadda6d8557501fcc0823509c60a37058ce4d2dda123296f67
 name = 'liter-llm'
 source = 'skills/liter-llm'
 commit = ''
-digest = 'sha256:2d35e1428215d87f888e90e03759c6c04a9e43955ef557becd431ed021be1948'
+digest = 'sha256:a330886fc59ccd1601910d175cef8b43db8e7b5242ea01f6c2881ea16787ab55'
 
 [[served]]
 name = 'liter-llm-calling-llms'
 source = 'skills/liter-llm-calling-llms'
 commit = ''
-digest = 'sha256:5fe92d8a516f5ff27277961d7521058da2a4846418c2b65443183a90daa2f18f'
+digest = 'sha256:79e158e00b9f363cb07e393b3c0d8b05252c2e6f2c56c8dce6fe2c480d06dbe9'
 
 [[served]]
 name = 'liter-llm-embeddings-and-search'
 source = 'skills/liter-llm-embeddings-and-search'
 commit = ''
-digest = 'sha256:06f1c7fa47822d3af769b8a8762415e93ec6d878b121eac5608c7eda186715e8'
+digest = 'sha256:c474327f1f072968af57fc84d0ff6351e6c2625e24df730f4ebf45111cc7bddc'
 
 [[served]]
 name = 'liter-llm-running-the-proxy'
 source = 'skills/liter-llm-running-the-proxy'
 commit = ''
-digest = 'sha256:5f1f953c9719f038b33600c35a0e0424e9e3f9ce750558f8e0a6cc08a337c1fa'
+digest = 'sha256:ebeff64ae3cf83546d6fe767a59904f953db050bb239d246530da8db545ba405'
 
 [[served]]
 name = 'liter-llm-streaming-responses'
 source = 'skills/liter-llm-streaming-responses'
 commit = ''
-digest = 'sha256:8cde70aaaf4d59d30ca04bf597b6c34b7cd1a4719400b3a2e603621c159485f2'
+digest = 'sha256:c95ea2be4469aa13bd2d790c846ba9caa5470992a3288c915766821fc44b6463'
 
 [[served]]
 name = 'liter-llm-tool-calling'
 source = 'skills/liter-llm-tool-calling'
 commit = ''
-digest = 'sha256:2c66866fc3a1141d93e1b058484c9f45cf3736088d3d73460cec673516545f08'
+digest = 'sha256:767f8fc5c61e3f2caa03d5e994121410f7ac3c03eae2b2e15f046a0567cb0012'
 
 [[served]]
 name = 'liter-llm-using-the-mcp-server'
 source = 'skills/liter-llm-using-the-mcp-server'
 commit = ''
-digest = 'sha256:b1bfc7433931c8e1842cb2db4be54ed839140706b6b37104a3016cf7102a98ef'
+digest = 'sha256:cd8ccd017af228dc50a4107f6a916d60de2e4f886577452801a6e73e11d80600'
 
 [[served]]
 name = 'mcp'
@@ -285,169 +285,169 @@ digest = 'sha256:2700d984ba10baa2e16ed19b48cc8fd5f7351776f2ce03f6712394d3912f91c
 name = 'plugin.hermes.package.src.liter_llm_hermes_plugin.skills.liter-llm'
 source = 'plugin/.hermes/package/src/liter_llm_hermes_plugin/skills/liter-llm'
 commit = ''
-digest = 'sha256:88eae836fe5ae94427adee1215c0868a09679a231c51b0a4b4632caea168384b'
+digest = 'sha256:bc31b8831fbeb1ef9eb9f3b3b7485a42c29fe0642603fd7067ca40f3c7ac1269'
 
 [[served]]
 name = 'plugin.hermes.package.src.liter_llm_hermes_plugin.skills.liter-llm-calling-llms'
 source = 'plugin/.hermes/package/src/liter_llm_hermes_plugin/skills/liter-llm-calling-llms'
 commit = ''
-digest = 'sha256:6c258a3d167b72aa7ad8115cf8f052c707ab805e9127635def48316c2fa5915f'
+digest = 'sha256:edd3b569c1ed77139c85280b9c5874d50f84e634cd8194d4244efbe59421b291'
 
 [[served]]
 name = 'plugin.hermes.package.src.liter_llm_hermes_plugin.skills.liter-llm-embeddings-and-search'
 source = 'plugin/.hermes/package/src/liter_llm_hermes_plugin/skills/liter-llm-embeddings-and-search'
 commit = ''
-digest = 'sha256:3ca902e6d8c39c31f6a2dd26ddac58f8364361eda3f9edfa4d63a0f5a9037b3f'
+digest = 'sha256:f49d08c641c68849d8bb58229d2ef1dd655f4c3ca499265c147be9934907c809'
 
 [[served]]
 name = 'plugin.hermes.package.src.liter_llm_hermes_plugin.skills.liter-llm-running-the-proxy'
 source = 'plugin/.hermes/package/src/liter_llm_hermes_plugin/skills/liter-llm-running-the-proxy'
 commit = ''
-digest = 'sha256:eec3c30173ec22b23ef388774f58cc6c4ac4bf13ffff887d2f7256deca677a9f'
+digest = 'sha256:96a8339b3032bd8f9310193b698e981895c39dd441a2a83d48f7586d000b8c2c'
 
 [[served]]
 name = 'plugin.hermes.package.src.liter_llm_hermes_plugin.skills.liter-llm-streaming-responses'
 source = 'plugin/.hermes/package/src/liter_llm_hermes_plugin/skills/liter-llm-streaming-responses'
 commit = ''
-digest = 'sha256:e5625255638fb6eb59d7a0a5e5e7136ac0bc6ec83737ca60f58aeb590eb0e68a'
+digest = 'sha256:6bffcd5fc263490bf1d8e4bd71f1f5e5426bea0fd9070d76fafe118be92a512d'
 
 [[served]]
 name = 'plugin.hermes.package.src.liter_llm_hermes_plugin.skills.liter-llm-tool-calling'
 source = 'plugin/.hermes/package/src/liter_llm_hermes_plugin/skills/liter-llm-tool-calling'
 commit = ''
-digest = 'sha256:05dd10dff3435a3e648face2c50eaea568dae94aa47c87d72190c4cb5471e46a'
+digest = 'sha256:c95513801b9e368cac393dab2fbc720e47cd95aa3e1e6ee30079a2ccb0daed30'
 
 [[served]]
 name = 'plugin.hermes.package.src.liter_llm_hermes_plugin.skills.liter-llm-using-the-mcp-server'
 source = 'plugin/.hermes/package/src/liter_llm_hermes_plugin/skills/liter-llm-using-the-mcp-server'
 commit = ''
-digest = 'sha256:a32b4101abf617178554f4dae8f8174fc542359f5182b73564eba199af5a569b'
+digest = 'sha256:9759f3f16114390eeacb603ffea61667a47710769e3b78bf61988689a601e793'
 
 [[served]]
 name = 'plugin.hermes.plugins.liter-llm.skills.liter-llm'
 source = 'plugin/.hermes/plugins/liter-llm/skills/liter-llm'
 commit = ''
-digest = 'sha256:7f5512860da123f715b237bf14d3ddcb0e1e9bcc7360688a5ef134e1f5333181'
+digest = 'sha256:5a42b9cb659b23f5b97e62829b877b10d3e5c56a6be1a628354fc226e9f8e183'
 
 [[served]]
 name = 'plugin.hermes.plugins.liter-llm.skills.liter-llm-calling-llms'
 source = 'plugin/.hermes/plugins/liter-llm/skills/liter-llm-calling-llms'
 commit = ''
-digest = 'sha256:3edd1710eed086fe8e2e71340d92a4c85ee9dabc73ced5855ee925565b098fdf'
+digest = 'sha256:e5677218883a9234e11209266ffa918d7fb4f65edc8581174d5c4a74cfeae44a'
 
 [[served]]
 name = 'plugin.hermes.plugins.liter-llm.skills.liter-llm-embeddings-and-search'
 source = 'plugin/.hermes/plugins/liter-llm/skills/liter-llm-embeddings-and-search'
 commit = ''
-digest = 'sha256:11b1a9079f983a4018f7e831474c327a32037d1afb949f00f253eb904ef42522'
+digest = 'sha256:5ca936661362dbe991ce5de58cf055e194b1ad3b1f3d27fb21b7a24d57bee297'
 
 [[served]]
 name = 'plugin.hermes.plugins.liter-llm.skills.liter-llm-running-the-proxy'
 source = 'plugin/.hermes/plugins/liter-llm/skills/liter-llm-running-the-proxy'
 commit = ''
-digest = 'sha256:70d883bf6df2e56c006bc51f12bb45e0b674a01c0ea89f95a14b377b05bf40b7'
+digest = 'sha256:a25c3a77953f01566d0b60d8d36464c702f4445eefc8652b7a24204a60ec3831'
 
 [[served]]
 name = 'plugin.hermes.plugins.liter-llm.skills.liter-llm-streaming-responses'
 source = 'plugin/.hermes/plugins/liter-llm/skills/liter-llm-streaming-responses'
 commit = ''
-digest = 'sha256:8ee9c63c2db15eeb8edf952f6e62d134ef3cc5ad2ad3945ed263a612e8fb7229'
+digest = 'sha256:dbfade62b26495c4aac8d99ffab20fce85c2d761ea199a717334b5b3a6247884'
 
 [[served]]
 name = 'plugin.hermes.plugins.liter-llm.skills.liter-llm-tool-calling'
 source = 'plugin/.hermes/plugins/liter-llm/skills/liter-llm-tool-calling'
 commit = ''
-digest = 'sha256:5a4976b77d7a430add219b931594c5fdeee2f73283f9c5accc4f925e26f9e17a'
+digest = 'sha256:c6fdaa0718bfccacef8b9783b53c71d817fa0085ecee465c7e77927a9c4bd9fd'
 
 [[served]]
 name = 'plugin.hermes.plugins.liter-llm.skills.liter-llm-using-the-mcp-server'
 source = 'plugin/.hermes/plugins/liter-llm/skills/liter-llm-using-the-mcp-server'
 commit = ''
-digest = 'sha256:97357cc536cfe9551ff6b8e51c6ef3d3c19b753399bd06a2fd876fe123cad6ff'
+digest = 'sha256:15fa6b7c1bd76b9cc931aafb6a48da373961be90f3edc57e234b019206579c05'
 
 [[served]]
 name = 'plugin.opencode.skills.liter-llm'
 source = 'plugin/.opencode/skills/liter-llm'
 commit = ''
-digest = 'sha256:1a3300d6dff8159bb1ef609d064454744916f03b839b4bdeda8042336cb1e8e3'
+digest = 'sha256:a68d0a642caf1479690751565a83d8cbc8cbadb895587bc08293883ea6b898f6'
 
 [[served]]
 name = 'plugin.opencode.skills.liter-llm-calling-llms'
 source = 'plugin/.opencode/skills/liter-llm-calling-llms'
 commit = ''
-digest = 'sha256:c10a5253b9015d6ba7dc2e763ce32723d84cb31d42bceac869693a7119db2513'
+digest = 'sha256:d671ec024a6c42afb4a3ace9420154dae80ab38626599ea11b8435e26fc2f49a'
 
 [[served]]
 name = 'plugin.opencode.skills.liter-llm-embeddings-and-search'
 source = 'plugin/.opencode/skills/liter-llm-embeddings-and-search'
 commit = ''
-digest = 'sha256:2aa3661ba71af1ee2bc4210029faf70983ea4115054e37673f446c6104b8243c'
+digest = 'sha256:4ae8512606ca459f3461cb2ea5a755709b973264026953d11799d782ddb84305'
 
 [[served]]
 name = 'plugin.opencode.skills.liter-llm-running-the-proxy'
 source = 'plugin/.opencode/skills/liter-llm-running-the-proxy'
 commit = ''
-digest = 'sha256:7aa06ec807fbb59382f6f6224b092725e621c1b8d44113e895a828fdab198b5e'
+digest = 'sha256:71d792974de6b7dd27c27e46099e086c1d9937a1a1408492382688b10740d054'
 
 [[served]]
 name = 'plugin.opencode.skills.liter-llm-streaming-responses'
 source = 'plugin/.opencode/skills/liter-llm-streaming-responses'
 commit = ''
-digest = 'sha256:d6ee7bd457f8ae3b63fe4e60ba4597178a24b8f5ae1dc40b7c57d6684c66172d'
+digest = 'sha256:2631a5d2ecf15aba0569d3f642f4cad49b2cbe7f01584299e7469c86e32b6820'
 
 [[served]]
 name = 'plugin.opencode.skills.liter-llm-tool-calling'
 source = 'plugin/.opencode/skills/liter-llm-tool-calling'
 commit = ''
-digest = 'sha256:6bbc717b8ec7dc5eacef7597c7d16765493cbb8841c5d2095bea0971eca56f0f'
+digest = 'sha256:e5467e02d51185314f13910775f836b6838ced4b641f8a67f6def949b3bd1631'
 
 [[served]]
 name = 'plugin.opencode.skills.liter-llm-using-the-mcp-server'
 source = 'plugin/.opencode/skills/liter-llm-using-the-mcp-server'
 commit = ''
-digest = 'sha256:2ece9ec49d7545d1476391bbe598a7806c289555fe7a1050dc6d0bca45e519b3'
+digest = 'sha256:20ee44672d002e3c7bf455382215badb8902d989a4e51ae017788efff51ec9a2'
 
 [[served]]
 name = 'plugin.skills.liter-llm'
 source = 'plugin/skills/liter-llm'
 commit = ''
-digest = 'sha256:bf5244d848c3d67103f553df2787be2b70619657c267066c4b009ac09b083507'
+digest = 'sha256:7eb96a26fef7213ef5f765feea702933fd37b4b17fcc431bc2ea853543d9d4e9'
 
 [[served]]
 name = 'plugin.skills.liter-llm-calling-llms'
 source = 'plugin/skills/liter-llm-calling-llms'
 commit = ''
-digest = 'sha256:981d6b0f7432c067283732125224a0ea7f44a588df131cb60f25eb181cde8c65'
+digest = 'sha256:f1c09caa6539f36858b782aea1adf02c3cc189f729245b77110cd57fd3c3b764'
 
 [[served]]
 name = 'plugin.skills.liter-llm-embeddings-and-search'
 source = 'plugin/skills/liter-llm-embeddings-and-search'
 commit = ''
-digest = 'sha256:2d7a59a9ccd4cd3838e2d02aa93c38ee598a7222b32919c5a92e13e67c352aee'
+digest = 'sha256:85387514998abc49ecf8bb2c0f3f0bf90d140d4e0e0adff74d45e7d72806cf26'
 
 [[served]]
 name = 'plugin.skills.liter-llm-running-the-proxy'
 source = 'plugin/skills/liter-llm-running-the-proxy'
 commit = ''
-digest = 'sha256:cdbb54cfbf79fac65a9f0abe7c523947b147f6374a936ba31e31534255e87291'
+digest = 'sha256:889393f88a1daa7d5ee7c2453dcb6ed193840b21d8af5d8173cb888d6fefa028'
 
 [[served]]
 name = 'plugin.skills.liter-llm-streaming-responses'
 source = 'plugin/skills/liter-llm-streaming-responses'
 commit = ''
-digest = 'sha256:19dabf8c5310dd5100293fb56dd320f468c8898c95220bfc242d0cbb3188ce3f'
+digest = 'sha256:0841b396de07251ca5f7c0c08a1964958dc8e8ce6a82073c727d1e2297a0aaf7'
 
 [[served]]
 name = 'plugin.skills.liter-llm-tool-calling'
 source = 'plugin/skills/liter-llm-tool-calling'
 commit = ''
-digest = 'sha256:11a6cf027f99aa5f0ef21173d46797d5244b1fd224c74f6824f4f79f33593191'
+digest = 'sha256:2af88ed1d4a8da729e4603011474e2ceb5fcb9096c4e18993dcb29d43fcf4dc4'
 
 [[served]]
 name = 'plugin.skills.liter-llm-using-the-mcp-server'
 source = 'plugin/skills/liter-llm-using-the-mcp-server'
 commit = ''
-digest = 'sha256:6e8934c627e9f4956f1bb5d6e505034e1a6d43dcab45c4f92e3cdf32c919601a'
+digest = 'sha256:c04aec5416f24a0bee749ff209d4061c582e154498f6fe78976443c85a261884'
 
 [[served]]
 name = 'poly-lint-format'

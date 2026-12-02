@@ -4,9 +4,12 @@ use std::time::Duration;
 use secrecy::SecretString;
 
 use crate::auth::CredentialProvider;
+use crate::cost::PricingSource;
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 use crate::error::{LiterLlmError, Result};
-use crate::http::transport::TransportConfig;
+use crate::http::retry::HttpRetryPolicy;
+use crate::http::transport::{HttpTransport, TransportConfig};
+use crate::provider::{OutboundPolicy, ProviderAdapter, ProviderRegistry};
 #[cfg(feature = "tower")]
 use crate::tower::{BudgetConfig, CacheConfig, CacheStore, InFlightLimitConfig, LlmHook, RateLimitConfig};
 
@@ -16,6 +19,7 @@ pub(crate) fn validate_response_limit(limit: Option<usize>) -> Result<()> {
         return Err(LiterLlmError::BadRequest {
             message: "max_response_bytes must be nonzero".into(),
             status: 400,
+            upstream: None,
         });
     }
     Ok(())
@@ -27,6 +31,7 @@ pub(crate) fn validate_connect_timeout(timeout: Duration) -> Result<()> {
         return Err(LiterLlmError::BadRequest {
             message: "connect_timeout must be greater than zero".into(),
             status: 400,
+            upstream: None,
         });
     }
     Ok(())
@@ -37,6 +42,7 @@ pub(crate) fn validate_connect_timeout(timeout: Duration) -> Result<()> {
 /// `api_key` is stored as a [`SecretString`] so it is zeroed on drop and never
 /// printed accidentally.  Access it via [`secrecy::ExposeSecret`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ClientConfig {
     /// API key for authentication (stored as a secret).
     pub api_key: SecretString,
@@ -72,7 +78,22 @@ pub struct ClientConfig {
     /// an IP-literal host before it sends the request. An IPv6 address that carries an IPv4 address
     /// is checked as that IPv4 address too, and an ISATAP address is always refused. A list turns
     /// proxies off. `None` or an empty list sets no rule. `wasm32` refuses a list that is not empty.
+    ///
+    /// Only the client this crate builds checks a host name's addresses: a caller-supplied
+    /// transport has no guarded resolver, so setting a list together with one is refused at
+    /// construction.
     pub blocked_networks: Option<Vec<String>>,
+    /// The outbound policy this client applies, when it sets one.
+    ///
+    /// Set through [`ClientConfigBuilder::outbound_policy`]. When set, URL validation, the
+    /// guarded DNS resolver and this client's credential fetchers use it instead of the
+    /// process-wide policy that
+    /// [`set_outbound_policy`](crate::provider::set_outbound_policy) installs. When `None`, the
+    /// process-wide policy applies as before.
+    ///
+    /// [`ClientConfig::blocked_networks`] stays an additional filter: an address in that list is
+    /// refused even where this policy would allow it.
+    pub(crate) outbound_policy: Option<Arc<OutboundPolicy>>,
     /// Extra headers sent on every request.
     ///
     /// Use `Vec<(String, String)>` rather than `HashMap` to preserve insertion
@@ -86,6 +107,57 @@ pub struct ClientConfig {
     /// When set, the client calls `resolve()` before each request to obtain
     /// a fresh credential.  When `None`, the static `api_key` is used.
     pub credential_provider: Option<Arc<dyn CredentialProvider>>,
+
+    /// The AWS credential chain installed automatically for a Bedrock client.
+    ///
+    /// Kept apart from [`Self::credential_provider`] so it is only consulted for
+    /// Bedrock requests: a `provider/model` request to another provider on the
+    /// same client keeps the static `api_key` and never resolves this chain.
+    pub(crate) automatic_credential_provider: Option<Arc<dyn CredentialProvider>>,
+
+    /// Provider adapter that serves every request of this client, when set.
+    ///
+    /// An adapter replaces provider selection: every model goes to it, and the built-in
+    /// provider table is not consulted. `base_url` still moves it to another host. Set it
+    /// through [`ClientConfigBuilder::provider_adapter`], or with
+    /// [`DefaultClient::with_provider`](crate::DefaultClient::with_provider). See
+    /// [`ProviderAdapter`] for the contract and the stability policy.
+    pub(crate) provider_adapter: Option<Arc<dyn ProviderAdapter>>,
+
+    /// The custom providers this client routes to, when set.
+    ///
+    /// A registry replaces nothing: provider detection consults it first, then the process-wide
+    /// registry that [`register_custom_provider`](crate::register_custom_provider) writes, then
+    /// the built-in providers. A client without one consults the process-wide registry only, as
+    /// before. Set it through [`ClientConfigBuilder::provider_registry`].
+    pub(crate) provider_registry: Option<Arc<ProviderRegistry>>,
+
+    /// Whether the Azure deployment serves a reasoning model, when set.
+    ///
+    /// Azure names the request model after the deployment, and the operator chooses that
+    /// name, so `chat-prod` hides an `o3` model. Set this through
+    /// [`ClientConfigBuilder::reasoning`]. `None` keeps the name-prefix heuristic.
+    pub(crate) reasoning: Option<bool>,
+
+    /// Whether the client adapts tool parameter schemas to the provider's dialect.
+    ///
+    /// Set to `false` through
+    /// [`ClientConfigBuilder::adapt_tool_schemas`](crate::client::ClientConfigBuilder::adapt_tool_schemas)
+    /// to send every `tools[].function.parameters` schema as written. A `ProviderAdapter` never
+    /// has its schemas adapted, whatever this is.
+    pub adapt_tool_schemas: bool,
+
+    /// Optional caller-supplied pricing source for cost accounting.
+    ///
+    /// Cost, budget and cost-rate-limit middleware consult this before the
+    /// embedded catalog, so a client can apply negotiated rates or price
+    /// models the catalog does not know. When `None`, those layers use the
+    /// embedded catalog and any installed runtime overlay.
+    ///
+    /// Set via [`ClientConfigBuilder::pricing_source`] or
+    /// [`ClientBuilder::pricing_source`](crate::ClientBuilder::pricing_source);
+    /// read via [`ClientConfig::pricing_source`].
+    pub(crate) pricing: Option<Arc<dyn PricingSource>>,
 
     /// Configuration for the response cache Tower middleware layer.
     ///
@@ -158,6 +230,31 @@ pub struct ClientConfig {
     /// HTTP transport configuration for connection pooling, DNS caching, and protocol selection.
     pub transport: TransportConfig,
 
+    /// The transport that carries unary calls, when the caller supplied one.
+    ///
+    /// `None` builds the reqwest client this crate has always built. Set through
+    /// [`ClientConfigBuilder::http_client`] or [`ClientConfigBuilder::http_transport`].
+    ///
+    /// A supplied transport bypasses the guarded DNS resolver and the no-redirect policy the
+    /// built client carries. URL validation still runs on every request, against the process-wide
+    /// [`OutboundPolicy`](crate::provider::OutboundPolicy). A non-empty
+    /// [`ClientConfig::blocked_networks`] needs that resolver, so a client that sets both a
+    /// supplied transport and blocked networks is refused at construction.
+    pub(crate) http_transport: Option<Arc<dyn HttpTransport>>,
+
+    /// The transport that carries streaming calls, when the caller supplied one.
+    ///
+    /// `None` reuses [`ClientConfig::http_transport`] when that is set, and builds the streaming
+    /// reqwest client (a read timeout rather than a whole-request deadline) otherwise.
+    pub(crate) http_stream_transport: Option<Arc<dyn HttpTransport>>,
+
+    /// The HTTP-level retry and back-off policy for every request.
+    ///
+    /// Set through [`ClientConfigBuilder::http_retry_policy`]. The default keeps the crate's
+    /// historical behavior: exponential from 1 s, capped at 30 s, jittered, retrying
+    /// 429, 500, 502, 503, 504 and 529.
+    pub(crate) http_retry_policy: HttpRetryPolicy,
+
     /// AWS region for the Bedrock provider (`bedrock/` model prefix).
     ///
     /// When unset, resolution falls back to `AWS_DEFAULT_REGION`, then
@@ -201,10 +298,20 @@ impl ClientConfig {
             max_retries: 3,
             max_response_bytes: None,
             blocked_networks: None,
+            outbound_policy: None,
             extra_headers: Vec::new(),
             credential_provider: None,
+            automatic_credential_provider: None,
+            provider_adapter: None,
+            provider_registry: None,
+            reasoning: None,
+            adapt_tool_schemas: true,
+            pricing: None,
             load_env: true,
             transport: TransportConfig::default(),
+            http_transport: None,
+            http_stream_transport: None,
+            http_retry_policy: HttpRetryPolicy::default(),
             bedrock_region: None,
             bedrock_cross_region_prefix: None,
             bedrock_access_key_id: None,
@@ -237,6 +344,59 @@ impl ClientConfig {
     pub fn headers(&self) -> &[(String, String)] {
         &self.extra_headers
     }
+
+    /// The caller-supplied pricing source, or `None` when cost accounting uses
+    /// the embedded catalog and any installed runtime overlay.
+    #[must_use]
+    pub fn pricing_source(&self) -> Option<&Arc<dyn PricingSource>> {
+        self.pricing.as_ref()
+    }
+
+    /// The caller-supplied unary transport, or `None` when the crate builds its own client.
+    #[must_use]
+    pub fn http_transport(&self) -> Option<&Arc<dyn HttpTransport>> {
+        self.http_transport.as_ref()
+    }
+
+    /// The outbound policy this client applies, or `None` when it follows the process-wide policy.
+    #[must_use]
+    pub fn outbound_policy(&self) -> Option<&Arc<OutboundPolicy>> {
+        self.outbound_policy.as_ref()
+    }
+
+    /// The caller-supplied streaming transport, or `None` when streaming reuses the unary
+    /// transport or the crate builds its own client.
+    #[must_use]
+    pub fn http_stream_transport(&self) -> Option<&Arc<dyn HttpTransport>> {
+        self.http_stream_transport.as_ref()
+    }
+
+    /// The HTTP-level retry and back-off policy.
+    #[must_use]
+    pub fn retry_policy(&self) -> &HttpRetryPolicy {
+        &self.http_retry_policy
+    }
+
+    /// The adapter that serves every request of this client, when one is set.
+    ///
+    /// See [`ClientConfigBuilder::provider_adapter`].
+    #[must_use]
+    pub fn provider_adapter(&self) -> Option<&Arc<dyn ProviderAdapter>> {
+        self.provider_adapter.as_ref()
+    }
+
+    /// Make `adapter` serve every request of this client.
+    pub(crate) fn set_provider_adapter(&mut self, adapter: Arc<dyn ProviderAdapter>) {
+        self.provider_adapter = Some(adapter);
+    }
+
+    /// The custom providers this client routes to, when one is set.
+    ///
+    /// See [`ClientConfigBuilder::provider_registry`].
+    #[must_use]
+    pub fn provider_registry(&self) -> Option<&Arc<ProviderRegistry>> {
+        self.provider_registry.as_ref()
+    }
 }
 
 /// Note: intentionally does *not* implement `Debug` so the secret key is never
@@ -263,12 +423,29 @@ impl std::fmt::Debug for ClientConfig {
             .field("max_retries", &self.max_retries)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("blocked_networks", &self.blocked_networks)
+            .field("outbound_policy", &self.outbound_policy)
             .field("extra_headers", &redacted_headers)
             .field("load_env", &self.load_env)
             .field(
                 "credential_provider",
                 &self.credential_provider.as_ref().map(|_| "[configured]"),
             )
+            .field(
+                "provider_adapter",
+                &self.provider_adapter.as_ref().map(|adapter| adapter.name()),
+            )
+            .field(
+                "provider_registry",
+                &self.provider_registry.as_ref().map(|registry| registry.as_ref()),
+            )
+            .field("reasoning", &self.reasoning)
+            .field("pricing", &self.pricing.as_ref().map(|_| "[configured]"))
+            .field("http_transport", &self.http_transport.as_ref().map(|_| "[configured]"))
+            .field(
+                "http_stream_transport",
+                &self.http_stream_transport.as_ref().map(|_| "[configured]"),
+            )
+            .field("http_retry_policy", &self.http_retry_policy)
             .field("bedrock_region", &self.bedrock_region)
             .field("bedrock_cross_region_prefix", &self.bedrock_cross_region_prefix)
             .field(
@@ -283,6 +460,11 @@ impl std::fmt::Debug for ClientConfig {
                 "bedrock_session_token",
                 &self.bedrock_session_token.as_ref().map(|_| "[redacted]"),
             );
+
+        dbg.field(
+            "automatic_credential_provider",
+            &self.automatic_credential_provider.as_ref().map(|_| "[configured]"),
+        );
 
         #[cfg(feature = "tower")]
         {
@@ -400,12 +582,89 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Apply `policy` to this client instead of the process-wide outbound policy.
+    ///
+    /// URL validation, the guarded DNS resolver of the client this crate builds, and this
+    /// client's credential fetchers use the policy. The process-wide policy still applies to
+    /// clients that set none. [`blocked_networks`](Self::blocked_networks) stays an additional
+    /// filter.
+    ///
+    /// A caller-supplied transport still replaces the resolver and the no-redirect policy, as it
+    /// does for the process-wide policy; URL validation runs against this policy either way.
+    pub fn outbound_policy(mut self, policy: Arc<OutboundPolicy>) -> Self {
+        self.config.outbound_policy = Some(policy);
+        self
+    }
+
     /// Set a dynamic credential provider for token-based or refreshable auth.
     ///
     /// When configured, the client calls `resolve()` before each request
     /// instead of using the static `api_key` for authentication.
     pub fn credential_provider(mut self, provider: Arc<dyn CredentialProvider>) -> Self {
         self.config.credential_provider = Some(provider);
+        self
+    }
+
+    /// Serve every request of this client with `adapter`.
+    ///
+    /// The adapter replaces provider selection: every model goes to it, and `base_url` still
+    /// moves it to another host. A `ManagedClient` built from this config applies its
+    /// middleware stack around the adapter. See [`ProviderAdapter`].
+    #[cfg_attr(alef, alef(skip))]
+    pub fn provider_adapter(mut self, adapter: Arc<dyn ProviderAdapter>) -> Self {
+        self.config.provider_adapter = Some(adapter);
+        self
+    }
+
+    /// Route this client's custom providers through `registry`.
+    ///
+    /// Provider detection consults the registry first, then the process-wide registry that
+    /// [`register_custom_provider`](crate::register_custom_provider) writes, then the built-in
+    /// providers. A client without a registry consults the process-wide one only. The registry
+    /// holds both config-defined providers and [`ProviderAdapter`] implementations, and an entry
+    /// claimed by it outranks the built-in provider that a model name alone selects.
+    ///
+    /// A `model_hint` and a `base_url` still pin the client as they do without a registry: a bare
+    /// model stays on the hinted provider, and a `base_url` sends every model to its host.
+    #[cfg_attr(alef, alef(skip))]
+    pub fn provider_registry(mut self, registry: Arc<ProviderRegistry>) -> Self {
+        self.config.provider_registry = Some(registry);
+        self
+    }
+
+    /// Declare whether the Azure deployment serves a reasoning model.
+    ///
+    /// Azure sends the deployment name as the request model, and the operator chooses that
+    /// name, so a deployment called `chat-prod` can serve an `o3` model. Set this when the
+    /// deployment serves an o-series or `gpt-5` model: `temperature` and `top_p` are removed
+    /// and `max_tokens` becomes `max_completion_tokens`. When unset, the deployment name
+    /// decides. Has no effect on providers other than Azure.
+    pub fn reasoning(mut self, enabled: bool) -> Self {
+        self.config.reasoning = Some(enabled);
+        self
+    }
+
+    /// Send tool parameter schemas as written instead of adapting them to the provider's
+    /// dialect (default: `true`, adapt them).
+    ///
+    /// The client rewrites `tools[].function.parameters` before the request transform: with
+    /// `strict: true` an OpenAI-compatible schema is closed and every property is listed in
+    /// `required`, a Gemini schema is rewritten into the `parameters` OpenAPI subset, and a tool
+    /// name outside the provider's rule is a `BadRequest`. With this off, the caller's schema and
+    /// tool names reach the provider unchanged. Tools supplied through `extra_body` are never
+    /// adapted. See [`crate::provider::validate_tools`] to check a tool set without a request.
+    pub fn adapt_tool_schemas(mut self, enabled: bool) -> Self {
+        self.config.adapt_tool_schemas = enabled;
+        self
+    }
+
+    /// Set a caller-supplied pricing source for cost accounting.
+    ///
+    /// Cost, budget and cost-rate-limit middleware consult the source before
+    /// the embedded catalog, falling back to the catalog when it returns
+    /// `None`. See [`PricingSource`].
+    pub fn pricing_source(mut self, source: Arc<dyn PricingSource>) -> Self {
+        self.config.pricing = Some(source);
         self
     }
 
@@ -549,6 +808,69 @@ impl ClientConfigBuilder {
     /// and protocol selection.
     pub fn transport(mut self, config: TransportConfig) -> Self {
         self.config.transport = config;
+        self
+    }
+
+    /// Send unary calls through `client` instead of the client the crate builds.
+    ///
+    /// The crate's TLS, proxy, redirect and DNS policy does not apply to a supplied client, so
+    /// configure those on `client` yourself. URL validation still runs on every request.
+    ///
+    /// A supplied unary client also carries streaming calls unless
+    /// [`http_stream_client`](Self::http_stream_client) supplies another one, so a single call
+    /// covers both.
+    ///
+    /// Taking a `reqwest::Client` makes reqwest's major version part of this crate's public API:
+    /// a major reqwest upgrade can require a change here.
+    #[cfg(any(feature = "native-http", feature = "wasm-http"))]
+    pub fn http_client(mut self, client: reqwest::Client) -> Self {
+        self.config.http_transport = Some(Arc::new(crate::http::transport::ReqwestTransport::new(client)));
+        self
+    }
+
+    /// Send streaming calls through `client` instead of the client the crate builds.
+    ///
+    /// Streaming calls need a read timeout rather than a whole-request deadline, which is why
+    /// the crate builds a second client; supply one here to keep that behavior with your own
+    /// client. See [`http_client`](Self::http_client) for what a supplied client bypasses.
+    #[cfg(any(feature = "native-http", feature = "wasm-http"))]
+    pub fn http_stream_client(mut self, client: reqwest::Client) -> Self {
+        self.config.http_stream_transport = Some(Arc::new(crate::http::transport::ReqwestTransport::new(client)));
+        self
+    }
+
+    /// Send unary calls through a custom [`HttpTransport`].
+    ///
+    /// Use this for a transport that is not a `reqwest::Client`: a tower stack, an application's
+    /// own HTTP client, or a test double that answers without a socket. The transport carries
+    /// only the wire exchange; retries, response size limits and URL validation stay in the crate.
+    ///
+    /// The crate's no-redirect policy and its guarded DNS resolver belong to the client it
+    /// builds, so they do not apply here: the transport must enforce any redirect or DNS limit
+    /// itself. A non-empty [`blocked_networks`](Self::blocked_networks) needs that resolver, so
+    /// setting one here is refused at construction.
+    ///
+    /// A supplied transport also carries streaming calls unless
+    /// [`http_stream_transport`](Self::http_stream_transport) supplies another one.
+    pub fn http_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.config.http_transport = Some(transport);
+        self
+    }
+
+    /// Send streaming calls through a custom [`HttpTransport`].
+    ///
+    /// The crate's no-redirect policy and its guarded DNS resolver belong to the client it
+    /// builds, so they do not apply here: the transport must enforce any redirect or DNS limit
+    /// itself. A non-empty [`blocked_networks`](Self::blocked_networks) is refused at
+    /// construction when a supplied transport would bypass it.
+    pub fn http_stream_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.config.http_stream_transport = Some(transport);
+        self
+    }
+
+    /// Replace the HTTP-level retry and back-off policy.
+    pub fn http_retry_policy(mut self, policy: HttpRetryPolicy) -> Self {
+        self.config.http_retry_policy = policy;
         self
     }
 

@@ -28,6 +28,8 @@
 //! Every instrument observation carries the following key-value pairs from
 //! the GenAI semantic conventions:
 //! - `gen_ai.system` — provider prefix (e.g. `"openai"`).
+//! - `gen_ai.provider.name` — the same provider prefix under the current GenAI
+//!   semantic-convention key.
 //! - `gen_ai.request.model` — the model name from the request.
 //! - `gen_ai.response.model` — the model from the response (may differ).
 //! - `gen_ai.operation.name` — `"chat"`, `"embeddings"`, etc.
@@ -44,6 +46,24 @@
 //!    the provider — so `MetricsLayer` deliberately does not call
 //!    `global::meter` itself. Until `init_meter` runs, every recorder in this
 //!    module, and [`MetricsService`] itself, is a silent no-op.
+//!
+//!    Applications that run more than one client against different meter
+//!    providers skip the global installation and pass each client's meter to
+//!    [`MetricsLayer::with_meter`] instead. Cost observations are recorded by
+//!    [`super::cost::CostTrackingLayer`], so give that layer the same meter when
+//!    it is in the stack. This keeps the two clients' observations in separate
+//!    providers without touching process-global state:
+//!
+//!    ```rust,ignore
+//!    let client_a = ServiceBuilder::new()
+//!        .layer(MetricsLayer::with_meter(meter_a.clone()))
+//!        .layer(CostTrackingLayer::with_meter(meter_a))
+//!        .service(a);
+//!    let client_b = ServiceBuilder::new()
+//!        .layer(MetricsLayer::with_meter(meter_b.clone()))
+//!        .layer(CostTrackingLayer::with_meter(meter_b))
+//!        .service(b);
+//!    ```
 //! 2. **Add the layer to the request pipeline.** Unlike step 1, this is not
 //!    an OTel-wide convention: `MetricsLayer` is a regular `tower::Layer` and,
 //!    like every other layer in this module, is only applied where a caller
@@ -75,18 +95,15 @@ mod inner {
 
     use std::sync::Arc;
 
-    // ~keep This module's Meter/Instruments/attribute-cache statics are process-global
-    // ~keep state, which the repo's no-global-state convention otherwise forbids. True
-    // ~keep dependency injection would mean every Tower layer that records a metric
-    // ~keep (CacheLayer, CircuitLayer, the budget ledger, hedge, realtime sessions, ...)
-    // ~keep carries an `Arc<Instruments>` handle and every one of their public
-    // ~keep constructors accepts (or is given a setter for) it — a breaking change to
-    // ~keep the public API of roughly a dozen types across this crate. This mirrors how
-    // ~keep `opentelemetry::global` itself works (a single process-wide meter
-    // ~keep provider), so it is left as-is here rather than half-migrated.
+    // ~keep These statics are the process-global default used by the metric record
+    // ~keep helpers. `MetricsLayer` and `CostTrackingLayer` can be given their own
+    // ~keep meter through `with_meter`; the remaining helper-based layers (cache,
+    // ~keep circuit, budget, realtime) still read this default, and extending the
+    // ~keep same injection to them would change roughly a dozen public constructors.
     static METER: OnceLock<Meter> = OnceLock::new();
 
-    /// Initialise the global `Meter` used by all [`MetricsLayer`] instances.
+    /// Initialise the global `Meter` used by [`MetricsLayer`] instances that were
+    /// not given their own meter.
     ///
     /// Call this once during application startup with the meter obtained from
     /// your `opentelemetry` provider (e.g. `global::meter("liter-llm")`).
@@ -114,10 +131,11 @@ mod inner {
         METER.get()
     }
 
-    /// Cached OTel instruments for recording metrics.
+    /// OTel instruments for recording metrics.
     ///
-    /// Initialized once via [`init_meter`] and shared across all requests and
-    /// helper functions via `Arc` to avoid repeated instrument construction.
+    /// Built once per meter — the global one from [`init_meter`] or the
+    /// layer-scoped one from [`MetricsLayer::with_meter`] — and shared via `Arc`
+    /// to avoid repeated instrument construction.
     struct Instruments {
         op_duration: Histogram<f64>,
         token_usage: Histogram<u64>,
@@ -241,9 +259,10 @@ mod inner {
     }
 
     /// Retrieve or build the STATIC subset of GenAI attributes for a (system,
-    /// model) pair: `gen_ai.system` and `gen_ai.request.model`.
+    /// model) pair: `gen_ai.system`, `gen_ai.provider.name` and
+    /// `gen_ai.request.model`.
     ///
-    /// ~keep Only these two fields are safe to key a process-wide cache on.
+    /// ~keep Only these static fields are safe to key a process-wide cache on.
     /// ~keep `gen_ai.response.model` and `gen_ai.operation.name` vary *per call*
     /// ~keep even for the same (system, model) — the response model can differ
     /// ~keep from the request model, and `req.model()` is `None` (so `model` is
@@ -268,6 +287,7 @@ mod inner {
         let attrs: Arc<[KeyValue]> = Arc::from(
             vec![
                 KeyValue::new("gen_ai.system", system_arc.to_string()),
+                KeyValue::new("gen_ai.provider.name", system_arc.to_string()),
                 KeyValue::new("gen_ai.request.model", model_arc.to_string()),
             ]
             .into_boxed_slice(),
@@ -395,31 +415,92 @@ mod inner {
         None
     }
 
+    /// Handle to the instruments built for a single meter.
+    ///
+    /// Layers that record metrics hold one of these when they were given a meter,
+    /// so their observations bypass the process-global default. The handle is
+    /// crate-internal: callers configure it through `with_meter`.
+    #[derive(Clone)]
+    pub(crate) struct MetricsInstruments(Arc<Instruments>);
+
+    impl MetricsInstruments {
+        pub(crate) fn new(meter: &Meter) -> Self {
+            Self(Arc::new(Instruments::new(meter)))
+        }
+
+        pub(crate) fn record_cost_usd(&self, system: &str, model: &str, operation: &str, cost_usd: f64) {
+            record_cost_on(&self.0, system, model, operation, cost_usd);
+        }
+    }
+
     /// Tower [`Layer`] that records OTel GenAI semantic-convention metrics.
     ///
-    /// Metrics are only emitted when [`init_meter`] has been called before the
-    /// first request.  If the meter has not been initialised the layer is a
-    /// transparent pass-through.
-    #[derive(Clone)]
-    pub struct MetricsLayer;
+    /// By default metrics are emitted to the process-global meter installed by
+    /// [`init_meter`]; the layer is a transparent pass-through until that meter
+    /// exists. [`MetricsLayer::with_meter`] instead records into a meter owned by
+    /// this layer, so independent clients can report to independent providers in
+    /// the same process.
+    #[derive(Clone, Default)]
+    pub struct MetricsLayer {
+        /// Instruments for a layer-scoped meter; `None` falls back to the global meter.
+        instruments: Option<MetricsInstruments>,
+    }
+
+    // ~keep `MetricsLayer` used to be a unit struct, so `builder.layer(MetricsLayer)`
+    // ~keep is existing source-compatible usage. This value-namespace constant keeps
+    // ~keep that spelling working while the type gains an optional injected meter.
+    #[allow(non_upper_case_globals)]
+    pub const MetricsLayer: MetricsLayer = MetricsLayer { instruments: None };
+
+    impl MetricsLayer {
+        /// Create a layer that records to the process-global meter installed by
+        /// [`init_meter`].
+        #[must_use]
+        pub const fn new() -> Self {
+            Self { instruments: None }
+        }
+
+        /// Create a layer that records into `meter` instead of the process-global
+        /// one, without registering the meter globally.
+        ///
+        /// This scopes the layer's own request and token observations. Cost
+        /// observations come from [`super::cost::CostTrackingLayer`]; pass the same
+        /// meter to its `with_meter` to scope those too.
+        ///
+        /// Hidden from alef extraction alongside [`init_meter`]: the
+        /// `opentelemetry::metrics::Meter` parameter does not bridge to any host
+        /// language.
+        #[must_use]
+        #[cfg_attr(alef, alef(skip))]
+        pub fn with_meter(meter: Meter) -> Self {
+            Self {
+                instruments: Some(MetricsInstruments::new(&meter)),
+            }
+        }
+    }
 
     impl<S> Layer<S> for MetricsLayer {
         type Service = MetricsService<S>;
 
         fn layer(&self, inner: S) -> Self::Service {
-            MetricsService { inner }
+            MetricsService {
+                inner,
+                instruments: self.instruments.clone(),
+            }
         }
     }
 
     /// Tower service produced by [`MetricsLayer`].
     pub struct MetricsService<S> {
         inner: S,
+        instruments: Option<MetricsInstruments>,
     }
 
     impl<S: Clone> Clone for MetricsService<S> {
         fn clone(&self) -> Self {
             Self {
                 inner: self.inner.clone(),
+                instruments: self.instruments.clone(),
             }
         }
     }
@@ -447,13 +528,14 @@ mod inner {
                 .map(|(prefix, _)| prefix.to_owned())
                 .unwrap_or_default();
 
+            let layer_instruments = self.instruments.clone();
             let fut = self.inner.call(req);
 
             Box::pin(async move {
                 let result = fut.await;
                 let elapsed = start.elapsed().as_secs_f64();
 
-                let Some(instr) = instruments() else {
+                let Some(instr) = layer_instruments.map(|instruments| instruments.0).or_else(instruments) else {
                     return result;
                 };
 
@@ -514,6 +596,7 @@ mod inner {
                 1,
                 &[
                     KeyValue::new("gen_ai.system", system.to_owned()),
+                    KeyValue::new("gen_ai.provider.name", system.to_owned()),
                     KeyValue::new("gen_ai.request.model", model.to_owned()),
                     KeyValue::new("gen_ai.operation.name", operation.to_owned()),
                 ],
@@ -539,6 +622,7 @@ mod inner {
                 1,
                 &[
                     KeyValue::new("gen_ai.system", system.to_owned()),
+                    KeyValue::new("gen_ai.provider.name", system.to_owned()),
                     KeyValue::new("gen_ai.request.model", model.to_owned()),
                 ],
             );
@@ -555,6 +639,7 @@ mod inner {
                 1,
                 &[
                     KeyValue::new("gen_ai.system", system.to_owned()),
+                    KeyValue::new("gen_ai.provider.name", system.to_owned()),
                     KeyValue::new("gen_ai.request.model", model.to_owned()),
                     KeyValue::new("gen_ai.operation.name", operation.to_owned()),
                 ],
@@ -569,15 +654,22 @@ mod inner {
     /// If the meter has not been initialized, this call is a no-op.
     pub fn record_cost_usd(system: &str, model: &str, operation: &str, cost_usd: f64) {
         if let Some(instr) = instruments() {
-            instr.cost_usd.record(
-                cost_usd,
-                &[
-                    KeyValue::new("gen_ai.system", system.to_owned()),
-                    KeyValue::new("gen_ai.request.model", model.to_owned()),
-                    KeyValue::new("gen_ai.operation.name", operation.to_owned()),
-                ],
-            );
+            record_cost_on(&instr, system, model, operation, cost_usd);
         }
+    }
+
+    /// Record `gen_ai.client.cost.usd` through a specific instrument set, bypassing
+    /// the process-global meter.
+    fn record_cost_on(instr: &Instruments, system: &str, model: &str, operation: &str, cost_usd: f64) {
+        instr.cost_usd.record(
+            cost_usd,
+            &[
+                KeyValue::new("gen_ai.system", system.to_owned()),
+                KeyValue::new("gen_ai.provider.name", system.to_owned()),
+                KeyValue::new("gen_ai.request.model", model.to_owned()),
+                KeyValue::new("gen_ai.operation.name", operation.to_owned()),
+            ],
+        );
     }
 
     /// Resolve the effective `gen_ai.system` value: prefer the caller-supplied
@@ -611,6 +703,7 @@ mod inner {
                 1,
                 &[
                     KeyValue::new("gen_ai.system", resolve_system(system, model).to_owned()),
+                    KeyValue::new("gen_ai.provider.name", resolve_system(system, model).to_owned()),
                     KeyValue::new("gen_ai.request.model", model.to_owned()),
                     KeyValue::new("gen_ai.cache.tier", tier.to_owned()),
                 ],
@@ -632,6 +725,7 @@ mod inner {
                 1,
                 &[
                     KeyValue::new("gen_ai.system", resolve_system(system, model).to_owned()),
+                    KeyValue::new("gen_ai.provider.name", resolve_system(system, model).to_owned()),
                     KeyValue::new("gen_ai.request.model", model.to_owned()),
                     KeyValue::new("gen_ai.cache.tier", tier.to_owned()),
                 ],
@@ -639,9 +733,43 @@ mod inner {
         }
     }
 
+    /// Build the attributes for `gen_ai.budget.spend_usd`.
+    ///
+    /// Principal labels are only attached when the caller supplies them: the
+    /// `user` field is free text, so labelling every value would create an
+    /// unbounded number of series. [`super::budget::InMemoryBudgetLedger`]
+    /// leaves them unset by default and, when opted in, passes only principals
+    /// it tracked within its cap.
+    fn budget_spend_attributes(
+        model: &str,
+        provider: &str,
+        tenant_id: Option<&str>,
+        user_id: Option<&str>,
+        api_key_id: Option<&str>,
+    ) -> Vec<KeyValue> {
+        let mut attrs = vec![
+            KeyValue::new("gen_ai.request.model", model.to_owned()),
+            KeyValue::new("gen_ai.system", provider.to_owned()),
+            KeyValue::new("gen_ai.provider.name", provider.to_owned()),
+        ];
+        if let Some(tenant) = tenant_id {
+            attrs.push(KeyValue::new("gen_ai.budget.tenant_id", tenant.to_owned()));
+        }
+        if let Some(user) = user_id {
+            attrs.push(KeyValue::new("gen_ai.budget.user_id", user.to_owned()));
+        }
+        if let Some(key) = api_key_id {
+            attrs.push(KeyValue::new("gen_ai.budget.api_key_id", key.to_owned()));
+        }
+        attrs
+    }
+
     /// Record cumulative spend for a specific budget dimension.
     ///
-    /// Emits `gen_ai.budget.spend_usd` with dimension attributes.
+    /// Emits `gen_ai.budget.spend_usd` with dimension attributes. `tenant_id`
+    /// is always safe to label (the operator's tenant set is bounded);
+    /// `user_id` / `api_key_id` should be passed only when the caller can bound
+    /// their cardinality — see [`super::budget::BudgetMetricsLabels`].
     /// Call from [`super::budget::InMemoryBudgetLedger::record`] after each
     /// successful completion.  If the meter has not been initialized, this
     /// call is a no-op.
@@ -655,20 +783,10 @@ mod inner {
         cost_usd: f64,
     ) {
         if let Some(instr) = instruments() {
-            let mut attrs = vec![
-                KeyValue::new("gen_ai.request.model", model.to_owned()),
-                KeyValue::new("gen_ai.system", provider.to_owned()),
-            ];
-            if let Some(tenant) = tenant_id {
-                attrs.push(KeyValue::new("gen_ai.budget.tenant_id", tenant.to_owned()));
-            }
-            if let Some(user) = user_id {
-                attrs.push(KeyValue::new("gen_ai.budget.user_id", user.to_owned()));
-            }
-            if let Some(key) = api_key_id {
-                attrs.push(KeyValue::new("gen_ai.budget.api_key_id", key.to_owned()));
-            }
-            instr.budget_spend.record(cost_usd, &attrs);
+            instr.budget_spend.record(
+                cost_usd,
+                &budget_spend_attributes(model, provider, tenant_id, user_id, api_key_id),
+            );
         }
     }
 
@@ -690,6 +808,7 @@ mod inner {
                 &[
                     KeyValue::new("gen_ai.request.model", model.to_owned()),
                     KeyValue::new("gen_ai.system", provider.to_owned()),
+                    KeyValue::new("gen_ai.provider.name", provider.to_owned()),
                     KeyValue::new("gen_ai.budget.dimension", dimension.to_owned()),
                 ],
             );
@@ -702,9 +821,13 @@ mod inner {
     /// If the meter has not been initialized, this call is a no-op.
     pub fn record_realtime_session_duration(provider: &str, duration_secs: f64) {
         if let Some(instr) = instruments() {
-            instr
-                .realtime_session_duration
-                .record(duration_secs, &[KeyValue::new("gen_ai.system", provider.to_owned())]);
+            instr.realtime_session_duration.record(
+                duration_secs,
+                &[
+                    KeyValue::new("gen_ai.system", provider.to_owned()),
+                    KeyValue::new("gen_ai.provider.name", provider.to_owned()),
+                ],
+            );
         }
     }
 
@@ -720,6 +843,7 @@ mod inner {
                 1,
                 &[
                     KeyValue::new("gen_ai.system", provider.to_owned()),
+                    KeyValue::new("gen_ai.provider.name", provider.to_owned()),
                     KeyValue::new("gen_ai.realtime.direction", direction.to_owned()),
                     KeyValue::new("gen_ai.realtime.event_type", event_type.to_owned()),
                 ],
@@ -738,6 +862,7 @@ mod inner {
                 byte_count,
                 &[
                     KeyValue::new("gen_ai.system", provider.to_owned()),
+                    KeyValue::new("gen_ai.provider.name", provider.to_owned()),
                     KeyValue::new("gen_ai.realtime.direction", direction.to_owned()),
                 ],
             );
@@ -860,6 +985,55 @@ mod inner {
                 Arc::ptr_eq(&first, &second),
                 "expected the second lookup to reuse the cached Arc, not allocate a new one"
             );
+        }
+
+        /// GenAI semantic conventions replaced `gen_ai.system` with
+        /// `gen_ai.provider.name`; both are emitted so consumers reading either
+        /// key see the same provider.
+        ///
+        /// Revert line: deleting the `gen_ai.provider.name` entry from
+        /// `get_or_build_static_attrs` makes the first assertion observe `None`.
+        #[test]
+        fn base_attrs_carry_provider_name_matching_system() {
+            let attrs = build_base_attrs("openai", "gpt-4-provider-name-test", "gpt-4", "chat");
+            let value = |key: &str| {
+                attrs
+                    .iter()
+                    .find(|kv| kv.key.as_str() == key)
+                    .map(|kv| kv.value.as_str().into_owned())
+            };
+
+            assert_eq!(value("gen_ai.provider.name"), Some("openai".to_owned()));
+            assert_eq!(value("gen_ai.provider.name"), value("gen_ai.system"));
+        }
+
+        /// `gen_ai.budget.spend_usd` must not carry the caller-controlled `user`
+        /// or API-key ids unless they are explicitly supplied; the ledger passes
+        /// them only when opted in and tracked. Tenant ids stay, since the
+        /// operator's tenant set is bounded.
+        ///
+        /// Revert line: pushing `gen_ai.budget.user_id` / `gen_ai.budget.api_key_id`
+        /// unconditionally from the `Option` values makes the default assertions fail.
+        #[test]
+        fn budget_spend_attributes_omit_principal_labels_by_default() {
+            let value = |attrs: &[KeyValue], key: &str| {
+                attrs
+                    .iter()
+                    .find(|kv| kv.key.as_str() == key)
+                    .map(|kv| kv.value.as_str().into_owned())
+            };
+
+            let default_attrs = budget_spend_attributes("gpt-4", "openai", Some("acme"), None, None);
+            assert_eq!(
+                value(&default_attrs, "gen_ai.budget.tenant_id"),
+                Some("acme".to_owned())
+            );
+            assert_eq!(value(&default_attrs, "gen_ai.budget.user_id"), None);
+            assert_eq!(value(&default_attrs, "gen_ai.budget.api_key_id"), None);
+
+            let opted_in = budget_spend_attributes("gpt-4", "openai", None, Some("alice"), Some("key-1"));
+            assert_eq!(value(&opted_in, "gen_ai.budget.user_id"), Some("alice".to_owned()));
+            assert_eq!(value(&opted_in, "gen_ai.budget.api_key_id"), Some("key-1".to_owned()));
         }
 
         /// Regression for the attribute-cache poisoning bug: the cache used to be
@@ -1056,6 +1230,15 @@ mod inner {
     use crate::client::BoxFuture;
     use crate::error::{LiterLlmError, Result};
 
+    /// No-op handle used by layers that can hold a scoped instrument set when the
+    /// `otel` feature is disabled.
+    #[derive(Clone, Default)]
+    pub(crate) struct MetricsInstruments;
+
+    impl MetricsInstruments {
+        pub(crate) fn record_cost_usd(&self, _system: &str, _model: &str, _operation: &str, _cost_usd: f64) {}
+    }
+
     /// No-op metrics layer (compiled when `otel` feature is disabled).
     #[derive(Clone)]
     pub struct MetricsLayer;
@@ -1153,6 +1336,10 @@ mod inner {
     pub fn record_realtime_bytes(_provider: &str, _direction: &str, _byte_count: u64) {}
 }
 
+// ~keep The scoped-instrument handle stays crate-internal; layers outside this module
+// ~keep (cost tracking) hold it, but callers configure it through `with_meter`.
+pub(crate) use inner::MetricsInstruments;
+
 // ~keep Explicit re-exports, not `pub use inner::*`: alef's `validate_no_private_path_leaks`
 // cannot resolve a glob re-export out of a private module, so every item must be named
 // individually for the generated bindings to receive a public path.
@@ -1172,11 +1359,13 @@ pub use inner::{
 #[cfg(test)]
 #[cfg(feature = "otel")]
 mod tests {
+    use opentelemetry_sdk::metrics::InMemoryMetricExporter;
     use tower::{Layer as _, Service as _};
 
     use super::*;
+    use crate::tower::cost::CostTrackingLayer;
     use crate::tower::service::LlmService;
-    use crate::tower::tests_common::{MockClient, chat_req};
+    use crate::tower::tests_common::{CACHE_PRICED_MODEL, MockClient, chat_req};
     use crate::tower::types::LlmRequest;
 
     /// Verify that the MetricsLayer is a transparent pass-through when the meter
@@ -1215,5 +1404,111 @@ mod tests {
         record_cache_stale("openai", "gpt-4", "chat");
         record_circuit_trip("openai", "gpt-4");
         record_retry_attempt("openai", "gpt-4", "chat");
+    }
+
+    /// Every value of `attribute_key` the exporter received for
+    /// `metric_name`, in collection order.
+    fn recorded_attribute_values(
+        exporter: &InMemoryMetricExporter,
+        metric_name: &str,
+        attribute_key: &str,
+    ) -> Vec<String> {
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+
+        let collected = exporter.get_finished_metrics().expect("finished metrics");
+        collected
+            .iter()
+            .flat_map(|resource_metrics| resource_metrics.scope_metrics())
+            .flat_map(|scope_metrics| scope_metrics.metrics())
+            .filter(|metric| metric.name() == metric_name)
+            .filter_map(|metric| match metric.data() {
+                AggregatedMetrics::F64(MetricData::Histogram(histogram)) => Some(histogram),
+                _ => None,
+            })
+            .flat_map(|histogram| histogram.data_points())
+            .flat_map(|point| point.attributes())
+            .filter(|attribute| attribute.key.as_str() == attribute_key)
+            .map(|attribute| attribute.value.as_str().into_owned())
+            .collect()
+    }
+
+    /// Every `gen_ai.request.model` value the exporter received for the
+    /// request-duration histogram, in collection order.
+    fn recorded_request_models(exporter: &InMemoryMetricExporter) -> Vec<String> {
+        recorded_attribute_values(exporter, "gen_ai.client.operation.duration", "gen_ai.request.model")
+    }
+
+    /// Two clients in one process must be able to report into two independent
+    /// meters without either seeing the other's observations. Before
+    /// `MetricsLayer::with_meter` existed the only sink was the single
+    /// process-global meter, so one exporter would have received both models and
+    /// the other none; this asserts each exporter sees only its own client.
+    #[tokio::test]
+    async fn two_clients_record_into_their_own_meters() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+
+        let exporter_a = InMemoryMetricExporter::default();
+        let provider_a = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter_a.clone()).build())
+            .build();
+        let exporter_b = InMemoryMetricExporter::default();
+        let provider_b = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter_b.clone()).build())
+            .build();
+
+        let mut svc_a = MetricsLayer::with_meter(provider_a.meter("client-a")).layer(LlmService::new(MockClient::ok()));
+        let mut svc_b = MetricsLayer::with_meter(provider_b.meter("client-b")).layer(LlmService::new(MockClient::ok()));
+
+        svc_a
+            .call(LlmRequest::Chat(chat_req("openai/model-a")))
+            .await
+            .expect("client a should succeed");
+        svc_b
+            .call(LlmRequest::Chat(chat_req("openai/model-b")))
+            .await
+            .expect("client b should succeed");
+
+        provider_a.force_flush().expect("flush client a");
+        provider_b.force_flush().expect("flush client b");
+
+        assert_eq!(
+            recorded_request_models(&exporter_a),
+            vec!["openai/model-a".to_owned()],
+            "meter a must receive only client a's observation"
+        );
+        assert_eq!(
+            recorded_request_models(&exporter_b),
+            vec!["openai/model-b".to_owned()],
+            "meter b must receive only client b's observation"
+        );
+    }
+
+    /// Cost observations are recorded by [`CostTrackingLayer`], not by
+    /// [`MetricsLayer`], so a scoped meter is only complete when that layer is
+    /// given the same meter. This asserts the layer's cost metric reaches the
+    /// scoped exporter instead of the process-global one.
+    #[tokio::test]
+    async fn cost_layer_records_into_its_own_meter() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+
+        let mut svc =
+            CostTrackingLayer::with_meter(provider.meter("cost-client")).layer(LlmService::new(MockClient::ok()));
+        svc.call(LlmRequest::Chat(chat_req(CACHE_PRICED_MODEL)))
+            .await
+            .expect("priced call should succeed");
+        provider.force_flush().expect("flush cost client");
+
+        assert_eq!(
+            recorded_attribute_values(&exporter, "gen_ai.client.cost.usd", "gen_ai.request.model"),
+            vec![CACHE_PRICED_MODEL.to_owned()],
+            "the scoped meter must receive the cost observation"
+        );
     }
 }

@@ -58,6 +58,7 @@ use crate::error::{LiterLlmError, Result};
 /// assert_eq!(Weight::from_f64(-5.0).as_u32(), 0);
 /// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub struct Weight(u32);
 
 impl Weight {
@@ -260,6 +261,7 @@ impl<S> Router<S> {
             return Err(LiterLlmError::BadRequest {
                 message: "Router requires at least one deployment".into(),
                 status: 400,
+                upstream: None,
             });
         }
         if let RoutingStrategy::WeightedRandom { ref weights } = strategy {
@@ -271,6 +273,7 @@ impl<S> Router<S> {
                         deployments.len()
                     ),
                     status: 400,
+                    upstream: None,
                 });
             }
             let total: u64 = weights.iter().map(|w| u64::from(w.as_u32())).sum();
@@ -278,6 +281,7 @@ impl<S> Router<S> {
                 return Err(LiterLlmError::BadRequest {
                     message: "WeightedRandom: total weight must be positive".into(),
                     status: 400,
+                    upstream: None,
                 });
             }
         }
@@ -396,6 +400,7 @@ where
             Err(last_err.unwrap_or(LiterLlmError::ServerError {
                 message: "all deployments failed".into(),
                 status: 500,
+                upstream: None,
             }))
         })
     }
@@ -453,6 +458,7 @@ where
             Err(last_err.unwrap_or(LiterLlmError::ServerError {
                 message: "all deployments failed".into(),
                 status: 500,
+                upstream: None,
             }))
         })
     }
@@ -514,7 +520,7 @@ where
 /// data is available for the model.
 fn log_estimated_cost(model: Option<&str>, resp: &LlmResponse) {
     if let (Some(model_name), Some(usage)) = (model, resp.usage())
-        && let Some(cost) = crate::cost::completion_cost(model_name, usage.prompt_tokens, usage.completion_tokens)
+        && let Some(cost) = crate::cost::usage_cost(model_name, usage)
     {
         tracing::debug!(model = %model_name, cost_usd = cost, "cost-based routing: estimated cost");
     }
@@ -623,6 +629,7 @@ impl<D> UpstreamDiscover for D where D: Discover<Key = String> + Unpin + Send {}
 /// [`LiterLlmError`] variants.
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(alef, alef(skip))]
+#[non_exhaustive]
 pub enum RouterError {
     /// Discovery stream returned an error.
     #[error("discovery error (code 2001): {source}")]
@@ -655,6 +662,7 @@ impl From<RouterError> for LiterLlmError {
         LiterLlmError::ServerError {
             message: e.to_string(),
             status: 503,
+            upstream: None,
         }
     }
 }

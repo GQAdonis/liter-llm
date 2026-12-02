@@ -35,7 +35,7 @@ name = "liter-llm"
 # same fix already applied to the other vendored crates in vendor/git/
 # (surreal-memory, sycophancy-core). Values must stay in sync with
 # ../../Cargo.toml's `[workspace.package]` table when bumping upstream.
-version = "2.7.2"
+version = "2.8.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/xberg-io/liter-llm"
@@ -66,13 +66,26 @@ native-http = [
   "dep:memchr",
   "dep:gcp_auth",
   "dep:ipnet",
+  "dep:async-trait",
 ]
 
-wasm-http = ["dep:reqwest", "dep:memchr", "dep:gloo-timers", "dep:ipnet"]
+wasm-http = ["dep:reqwest", "dep:memchr", "dep:gloo-timers", "dep:ipnet", "dep:async-trait"]
 
-otel = ["dep:tracing-opentelemetry", "dep:opentelemetry"]
+# ~keep The OpenTelemetry layers live in `tower`, so `otel` without it would
+# ~keep pull the dependencies in but compile none of the instrumentation.
+otel = ["tower", "dep:tracing-opentelemetry", "dep:opentelemetry"]
 
-tower = ["dep:tower", "dep:futures-util", "dep:rand"]
+# ~keep `tower` supplies Service/Layer, `futures-util` the combinators and `rand`
+# ~keep the weighted-routing PRNG. `tokio` is needed directly by every middleware
+# ~keep layer: `sync` (locks, broadcast, semaphores), `task_local!`,
+# ~keep `runtime::Handle::try_current` and, on native targets, `net::lookup_host`.
+# ~keep Relying on `native-http` to enable it made `--features tower` alone fail to compile.
+tower = ["dep:tower", "dep:futures-util", "dep:rand", "dep:tokio"]
+
+# ~keep Exposes `budget::contract`, a reusable suite a third-party ledger runs from its own
+# ~keep tests. Off by default so the assertion helpers and their `tokio::spawn` use stay out
+# ~keep of normal builds; enable it only in a dev-dependency.
+test-support = ["tower"]
 
 opendal-cache = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:rustls", "tower"]
 
@@ -86,7 +99,7 @@ schema = ["dep:utoipa"]
 # ~keep and strips the prefix, but sends unsigned requests for mock base URLs.
 bedrock = ["native-http", "dep:aws-credential-types", "dep:aws-sigv4"]
 
-azure-auth = ["native-http"]
+azure-auth = ["native-http", "dep:jiff", "dep:pem", "dep:ring", "dep:sha1"]
 
 copilot-auth = ["native-http"]
 
@@ -97,6 +110,11 @@ vertex-auth = ["native-http", "dep:jsonwebtoken"]
 vertex-adc = ["native-http"]
 
 bedrock-auth = ["native-http"]
+
+# ~keep The default AWS credential chain reads local profile and SSO files and
+# ~keep reaches the link-local metadata endpoints, so it is opt-in rather than
+# ~keep part of `bedrock`.
+bedrock-credentials = ["native-http", "bedrock", "bedrock-auth", "tokio/process"]
 
 http3 = ["native-http"]
 
@@ -115,10 +133,12 @@ full = [
   "vertex-auth",
   "vertex-adc",
   "bedrock-auth",
+  "bedrock-credentials",
   "opendal-cache",
 ]
 
-etcd-key-resolver = ["dep:etcd-client"]
+# ~keep `EtcdKeyResolver` holds a `tokio::sync::Mutex`; native-http is not implied here.
+etcd-key-resolver = ["dep:etcd-client", "dep:tokio"]
 
 # ~keep Default remains native HTTP only so downstream `cargo build` avoids heavy deps.
 default = ["native-http"]
@@ -129,26 +149,27 @@ default = ["native-http"]
 # ~keep universal-agent-runtime's workspace, where Cargo resolves `workspace = true`
 # ~keep against UAR's root manifest (which has no [workspace.dependencies]) rather
 # ~keep than this repo's own. Values mirror ../../Cargo.toml [workspace.dependencies].
-ahash = "0.8"
 arc-swap = "1"
-async-trait = "0.1"
+# ~keep Only `BatchRetriever` uses it, and that trait is behind the HTTP features.
+async-trait = { version = "0.1", optional = true }
 aws-credential-types = { version = "1", optional = true }
 aws-sigv4 = { version = "1", features = ["sign-http", "http1"], optional = true }
 # ~keep Image data-URI helpers are transport-agnostic and must stay available
 # ~keep outside `native-http` and `wasm-http`.
 base64 = "0.23"
 bytes = "1"
-cel-interpreter = { version = "0.10", optional = true }
+cel-interpreter = { version = "0.10", default-features = false, features = ["regex"], optional = true }
 dashmap = "6"
 etcd-client = { version = "0.21", default-features = false, optional = true }
 futures-core = "0.3"
 futures-util = { version = "0.3", optional = true }
-gcp_auth = { version = "0.12", default-features = false, features = ["ring"], optional = true }
+gcp_auth = { version = "0.13", default-features = false, features = ["ring"], optional = true }
 hex = "0.4"
 http = "1"
 httpdate = "1"
 ipnet = { version = "2.12", optional = true }
-jsonwebtoken = { version = "11", default-features = false, features = ["use_pem"], optional = true }
+jiff = { version = "1", default-features = false, features = ["std"], optional = true }
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem"], optional = true }
 memchr = { version = "2", optional = true }
 opendal = { version = "0.59.5", default-features = false, features = [
     "services-memory",
@@ -157,6 +178,8 @@ opendal = { version = "0.59.5", default-features = false, features = [
     "services-s3",
 ], optional = true }
 opentelemetry = { version = "0.33", features = ["metrics"], optional = true }
+pem = { version = "4", optional = true }
+percent-encoding = "2"
 pin-project-lite = "0.2"
 # ~keep Only for RoutingStrategy::WeightedRandom's per-router PRNG (tower/router.rs);
 # ~keep sys_rng seeds it once at Router::new; SmallRng itself is unconditionally
@@ -165,10 +188,12 @@ pin-project-lite = "0.2"
 # ~keep today — liter-llm-wasm pins `default-features = false, features = ["wasm-http"]`.
 rand = { version = "0.10", default-features = false, features = ["std", "sys_rng"], optional = true }
 regex = "1"
+ring = { version = "0.17", optional = true }
 rust_decimal = { version = "1", features = ["serde"] }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = { version = "0.11", optional = true }
 sha2 = "0.11"
 thiserror = "2"
 tokenizers = { version = "0.23", default-features = false, features = ["http", "fancy-regex"], optional = true }
@@ -203,7 +228,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 # ~keep must be on for the crate to build for wasm32 without `liter-llm-wasm`.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
-# ~keep ahash still depends on getrandom 0.3, which needs its own `wasm_js` feature under that cfg.
+# ~keep `ahash` (reachable through the jsonschema dev-dependency) still depends on
+# ~keep getrandom 0.3, which needs its own `wasm_js` feature under that cfg.
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 gloo-timers = { version = "0.4", features = ["futures"], optional = true }
 
@@ -222,7 +248,10 @@ serde_json = "1"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 ctor = "1.0"
 etcd-client = { version = "0.21", default-features = false }
-jsonschema = "0.61"
+jsonschema = "0.64"
+# ~keep The `testing` feature supplies the in-memory metric exporter the metrics
+# ~keep tests read observations back from; it stays a dev-only dependency.
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "testing"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "multipart", "form", "gzip"] }
 serial_test = "4"
 tempfile = "3"

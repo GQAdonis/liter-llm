@@ -188,6 +188,11 @@ impl Provider for BaseUrlOverride {
         self.inner.transform_request(body)
     }
 
+    /// The dialect belongs to the wrapped provider, whose transform builds the body.
+    fn tool_schema_policy(&self, model: &str) -> Option<crate::provider::tool_schema::Policy> {
+        self.inner.tool_schema_policy(model)
+    }
+
     fn transform_response(&self, body: &mut serde_json::Value) -> Result<()> {
         self.inner.transform_response(body)
     }
@@ -216,12 +221,33 @@ impl Provider for BaseUrlOverride {
         self.inner.parse_stream_event(event_data)
     }
 
+    fn parse_eventstream_event(
+        &self,
+        event_type: &str,
+        payload: &str,
+    ) -> Result<Option<crate::types::ChatCompletionChunk>> {
+        self.inner.parse_eventstream_event(event_type, payload)
+    }
+
+    fn numbers_eventstream_tool_calls_by_block(&self) -> bool {
+        self.inner.numbers_eventstream_tool_calls_by_block()
+    }
+
     fn stream_format(&self) -> StreamFormat {
         self.inner.stream_format()
     }
 
     fn stream_has_final_event(&self) -> bool {
         self.inner.stream_has_final_event()
+    }
+
+    #[cfg(any(feature = "native-http", feature = "wasm-http"))]
+    fn chat_stream_protocol(&self) -> crate::http::chat_streaming::ChatStreamProtocol {
+        self.inner.chat_stream_protocol()
+    }
+
+    fn stream_is_anthropic(&self, model: &str) -> bool {
+        self.inner.stream_is_anthropic(model)
     }
 
     fn reports_invalid_key_as_400(&self) -> bool {
@@ -234,6 +260,22 @@ impl Provider for BaseUrlOverride {
 
     fn accepts_thinking_blocks(&self) -> bool {
         self.inner.accepts_thinking_blocks()
+    }
+
+    fn accepts_thought_signatures(&self) -> bool {
+        self.inner.accepts_thought_signatures()
+    }
+
+    fn accepts_cache_control(&self) -> bool {
+        self.inner.accepts_cache_control()
+    }
+
+    fn accepts_cache_control_for(&self, model: &str) -> bool {
+        self.inner.accepts_cache_control_for(model)
+    }
+
+    fn accepts_tool_result_error(&self) -> bool {
+        self.inner.accepts_tool_result_error()
     }
 
     fn signing_headers(&self, method: &str, url: &str, body: &[u8]) -> Result<Vec<(String, String)>> {
@@ -392,6 +434,7 @@ mod tests {
             Err(LiterLlmError::BadRequest {
                 message: "every-hook refuses".to_owned(),
                 status: 400,
+                upstream: None,
             })
         }
 
@@ -487,6 +530,7 @@ mod tests {
             LiterLlmError::ServerError {
                 message: format!("every-hook: {error}"),
                 status: 502,
+                upstream: None,
             }
         }
 
@@ -494,6 +538,20 @@ mod tests {
             Err(LiterLlmError::Streaming {
                 message: format!("every-hook: {event_data}"),
             })
+        }
+
+        fn parse_eventstream_event(
+            &self,
+            event_type: &str,
+            payload: &str,
+        ) -> Result<Option<crate::types::ChatCompletionChunk>> {
+            Err(LiterLlmError::Streaming {
+                message: format!("every-hook: {event_type}: {payload}"),
+            })
+        }
+
+        fn numbers_eventstream_tool_calls_by_block(&self) -> bool {
+            true
         }
 
         fn stream_format(&self) -> StreamFormat {
@@ -555,11 +613,16 @@ mod tests {
         next_models_page_url: Option<String>,
         transform_error: String,
         stream_events: Vec<String>,
+        eventstream_events: Vec<String>,
+        numbers_eventstream_tool_calls_by_block: bool,
         stream_format: StreamFormat,
         stream_has_final_event: bool,
         reports_invalid_key_as_400: bool,
         stream_tool_call_indexes_restart: bool,
         accepts_thinking_blocks: bool,
+        accepts_cache_control: bool,
+        accepts_cache_control_for: Vec<(&'static str, bool)>,
+        accepts_tool_result_error: bool,
         supports_streaming: bool,
     }
 
@@ -672,7 +735,12 @@ mod tests {
         let error = LiterLlmError::ServerError {
             message: r#"{"error":"boom"}"#.to_owned(),
             status: 500,
+            upstream: None,
         };
+        let eventstream_events = ["contentBlockDelta", "messageStop"]
+            .into_iter()
+            .map(|event_type| format!("{:?}", provider.parse_eventstream_event(event_type, r#"{"x":1}"#)))
+            .collect();
         Hooks {
             validate: format!("{:?}", provider.validate()),
             auth_header: provider
@@ -694,11 +762,19 @@ mod tests {
             ),
             transform_error: format!("{:?}", provider.transform_error(error)),
             stream_events,
+            eventstream_events,
+            numbers_eventstream_tool_calls_by_block: provider.numbers_eventstream_tool_calls_by_block(),
             stream_format: provider.stream_format(),
             stream_has_final_event: provider.stream_has_final_event(),
             reports_invalid_key_as_400: provider.reports_invalid_key_as_400(),
             stream_tool_call_indexes_restart: provider.stream_tool_call_indexes_restart(),
             accepts_thinking_blocks: provider.accepts_thinking_blocks(),
+            accepts_cache_control: provider.accepts_cache_control(),
+            accepts_cache_control_for: ["claude-3-5-sonnet", "gemini-1.5-pro"]
+                .into_iter()
+                .map(|model| (model, provider.accepts_cache_control_for(model)))
+                .collect(),
+            accepts_tool_result_error: provider.accepts_tool_result_error(),
             supports_streaming: provider.supports_streaming(),
             name,
         }

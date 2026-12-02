@@ -45,7 +45,7 @@ const HEADER_TYPE_STRING: u8 = 7;
 /// event and returns a parsed chunk or `None` for terminal events.
 #[allow(dead_code, reason = "retain the unconfigured raw request entry point")]
 pub async fn post_eventstream<P>(
-    client: &reqwest::Client,
+    transport: &dyn crate::http::transport::HttpTransport,
     request: StreamingPost<'_>,
     max_retries: u32,
     parse_event: P,
@@ -54,7 +54,7 @@ where
     P: Fn(&str, &str) -> Result<Option<ChatCompletionChunk>> + Send + 'static,
 {
     post_eventstream_bounded(
-        client,
+        transport,
         request,
         parse_event,
         ResponseReadOptions {
@@ -62,7 +62,12 @@ where
             max_response_bytes: None,
             timeout: None,
             invalid_key_as_400: false,
+            provider: None,
             network_rule: None,
+            outbound_policy: None,
+            retry_policy: crate::http::retry::default_retry_policy(),
+            default_headers: &[],
+            request_headers: &[],
         },
     )
     .await
@@ -80,7 +85,7 @@ where
     )
 )]
 pub(crate) async fn post_eventstream_bounded<P>(
-    client: &reqwest::Client,
+    transport: &dyn crate::http::transport::HttpTransport,
     request: StreamingPost<'_>,
     parse_event: P,
     options: ResponseReadOptions<'_>,
@@ -88,8 +93,8 @@ pub(crate) async fn post_eventstream_bounded<P>(
 where
     P: Fn(&str, &str) -> Result<Option<ChatCompletionChunk>> + Send + 'static,
 {
-    let resp = request.send(client, options).await?;
-    let byte_stream = crate::http::deadline::idle_timeout(resp.bytes_stream(), options.timeout);
+    let resp = request.send(transport, options).await?;
+    let byte_stream = crate::http::deadline::idle_timeout(resp.into_body(), options.timeout);
     let stream = EventStreamParser::new(byte_stream, parse_event);
     Ok(Box::pin(stream))
 }

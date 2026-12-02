@@ -52,6 +52,7 @@ pub(crate) fn validate_sampling_param_range(
                  the requested value or omit `{field}` to use the provider default"
             ),
             status: 400,
+            upstream: None,
         });
     }
     Ok(())
@@ -153,9 +154,9 @@ const PROVIDERS_JSON: &str = include_str!("../../schemas/providers.json");
 /// Lazy-initialised registry parsed from the embedded JSON.
 /// Stores a `Result` so that parse failures surface at call time rather than
 /// panicking the process (fix for the `.expect()` on LazyLock).
-static REGISTRY: LazyLock<std::result::Result<ProviderRegistry, String>> = LazyLock::new(|| {
+static REGISTRY: LazyLock<std::result::Result<BuiltinRegistry, String>> = LazyLock::new(|| {
     serde_json::from_str::<ProviderRegistryRaw>(PROVIDERS_JSON)
-        .map(ProviderRegistry::from_raw)
+        .map(BuiltinRegistry::from_raw)
         .map_err(|e| {
             // ~keep Logged once here (LazyLock evaluates its closure exactly once) rather
             // than at every `detect_provider`/`capabilities` call site that silently
@@ -166,10 +167,11 @@ static REGISTRY: LazyLock<std::result::Result<ProviderRegistry, String>> = LazyL
 });
 
 /// Access the registry, returning an error if the embedded JSON was invalid.
-fn registry() -> Result<&'static ProviderRegistry> {
+fn registry() -> Result<&'static BuiltinRegistry> {
     REGISTRY.as_ref().map_err(|e| LiterLlmError::ServerError {
         message: format!("embedded schemas/providers.json is invalid: {e}"),
         status: 500,
+        upstream: None,
     })
 }
 
@@ -186,6 +188,8 @@ struct RegionalEndpointConfig {
 ///
 /// Names the endpoints a provider can list in `no_route_endpoints` in providers.json.
 /// `Audio` covers both speech and transcription; `Image` covers image generation.
+/// `Batch`, `Files` and `Responses` are the routes whose clients send OpenAI's own path and
+/// body, which an OpenAI-compatible provider carries and a native API does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Endpoint {
@@ -197,6 +201,9 @@ pub(crate) enum Endpoint {
     Rerank,
     Search,
     Ocr,
+    Batch,
+    Files,
+    Responses,
 }
 
 impl Endpoint {
@@ -210,9 +217,20 @@ impl Endpoint {
             Self::Rerank => "rerank",
             Self::Search => "search",
             Self::Ocr => "ocr",
+            Self::Batch => "batch",
+            Self::Files => "files",
+            Self::Responses => "responses",
         }
     }
 }
+
+/// Routes that only an OpenAI-compatible API serves, at OpenAI's own path and body.
+///
+/// A provider whose own API is not OpenAI-compatible (Anthropic, Bedrock, Vertex AI, Google
+/// AI Studio, Cohere, Ollama) lists these in [`Provider::unrouted_endpoints`]: the batch,
+/// files and responses clients have no request mapping for it, so a call is refused instead
+/// of reaching a route that does not exist.
+pub(crate) const NO_OPENAI_COMPAT_ROUTE: &[Endpoint] = &[Endpoint::Batch, Endpoint::Files, Endpoint::Responses];
 
 /// Internal JSON shape: each provider entry with capability flags and streaming
 /// format, stored separately from the public [`ProviderConfig`] schema.
@@ -263,19 +281,22 @@ struct ProviderRegistryRaw {
     complex_providers: HashSet<String>,
 }
 
-/// The parsed and indexed registry.
+/// The parsed and indexed built-in registry (`schemas/providers.json`).
+///
+/// Distinct from `provider::ProviderRegistry`, the runtime registry of custom providers a
+/// client routes to.
 ///
 /// `providers` holds the full entries including capability flags and streaming
 /// format (for internal routing and capability lookup).  `configs` is a
 /// pre-extracted public-config slice returned by [`all_providers`].
 #[derive(Debug)]
-struct ProviderRegistry {
+struct BuiltinRegistry {
     providers: Vec<ProviderEntry>,
     configs: Vec<ProviderConfig>,
     complex_providers: HashSet<String>,
 }
 
-impl ProviderRegistry {
+impl BuiltinRegistry {
     fn from_raw(raw: ProviderRegistryRaw) -> Self {
         let configs = raw.providers.iter().map(|e| e.config.clone()).collect();
         Self {
@@ -463,6 +484,7 @@ pub(crate) fn stream_error_event(
         return Some(LiterLlmError::BadRequest {
             message: message.to_string(),
             status,
+            upstream: None,
         });
     }
     // ~keep `details` carries the Google `API_KEY_INVALID` reason that `from_status` reads.
@@ -474,6 +496,48 @@ pub(crate) fn stream_error_event(
         retry_after_field(event),
         invalid_key_as_400,
     ))
+}
+
+/// Parse one OpenAI-compatible stream event, the default for [`Provider::parse_stream_event`]
+/// and [`ProviderAdapter::parse_stream_event`](crate::provider::ProviderAdapter::parse_stream_event).
+///
+/// `invalid_key_as_400` is the calling provider's `reports_invalid_key_as_400`: for Google AI and
+/// Vertex AI a `400 API_KEY_INVALID` event is an authentication error, not a bad request.
+pub(crate) fn parse_openai_stream_event(
+    event_data: &str,
+    invalid_key_as_400: bool,
+) -> Result<Option<crate::types::ChatCompletionChunk>> {
+    // ~keep An OpenAI-compatible provider may accept a stream (HTTP 200,
+    // `text/event-stream`) and then abort mid-stream by sending a `data:`
+    // line carrying an error object — `{"error": {"message": ..., "code":
+    // ..., "status_code": ...}}` — before closing the connection. Groq does
+    // this when a model emits a malformed tool call. The status lives in the
+    // payload, not the response code, so it must be recovered here.
+    //
+    // This check must run BEFORE deserialization: `ChatCompletionChunk`
+    // defaults every field (so providers may omit `id`/`choices`/etc. on
+    // legitimate events — see #155), which means an error object would
+    // otherwise decode into a valid-looking, content-free chunk and the
+    // failure would vanish, leaving callers awaiting content that is never
+    // sent.
+    //
+    // ~keep The error kind comes from `LiterLlmError::from_status`, the same
+    // classifier the HTTP path uses, so an error event is the same kind
+    // mid-stream as the same body in an HTTP reply. A payload status in
+    // 400..=599 goes to that classifier as is. A payload status outside that
+    // range keeps its raw number in a bad-request error. With no usable status,
+    // `status_for_error_kind` reads one from the error code or type.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(event_data)
+        && let Some(err) = stream_error_event(&value, status_code_field(&value), invalid_key_as_400)
+    {
+        return Err(err);
+    }
+
+    serde_json::from_str::<crate::types::ChatCompletionChunk>(event_data)
+        .map(Some)
+        .map_err(|e| LiterLlmError::Streaming {
+            message: format!("failed to parse SSE data: {e}"),
+        })
 }
 
 /// A provider defines how to reach an LLM API endpoint.
@@ -508,8 +572,10 @@ pub(crate) trait Provider: Send + Sync {
 
     /// Endpoints this provider has no route for, although its other endpoints work.
     ///
-    /// Only a provider built from a registry entry lists any. A custom provider, and a
-    /// provider pinned by a `base_url`, keep the default empty list, whatever their name.
+    /// A provider built from a registry entry lists the endpoints its entry names. A provider
+    /// whose API is not OpenAI-compatible lists [`NO_OPENAI_COMPAT_ROUTE`], the batch, files
+    /// and responses routes it has no mapping for. A custom provider, and a provider pinned by
+    /// a `base_url`, keep the default empty list, whatever their name.
     fn unrouted_endpoints(&self) -> &[Endpoint] {
         &[]
     }
@@ -656,9 +722,34 @@ pub(crate) trait Provider: Send + Sync {
     }
 
     /// Transform the request body before sending, if needed.
+    ///
+    /// The default is a no-op: an OpenAI-compatible endpoint may accept image parts in a
+    /// `tool` message, so the text-only tool-result check is opt-in. Providers with a
+    /// known text-only tool message call `ensure_text_only_tool_results`.
     fn transform_request(&self, body: &mut serde_json::Value) -> Result<()> {
         let _ = body;
         Ok(())
+    }
+
+    /// The tool parameter dialect this provider accepts, or `None` to send schemas as written.
+    ///
+    /// The client runs [`tool_schema::adapt_request_tools`] with this policy before
+    /// [`Self::transform_request`], for a chat request whose
+    /// [`ClientConfig::adapt_tool_schemas`](crate::client::ClientConfig) is enabled. The default
+    /// answers the dialect of the provider's name, so a built-in provider needs no override; a
+    /// provider whose transform owns its schemas returns `None` (see
+    /// [`AdapterProvider`]).
+    fn tool_schema_policy(&self, model: &str) -> Option<tool_schema::Policy> {
+        Some(tool_schema::policy_for(self.name(), model))
+    }
+
+    /// Transform the request body with the client's per-deployment reasoning setting.
+    ///
+    /// Only Azure reads `reasoning`: its request model is the deployment name, which does
+    /// not name the model family. The default ignores it and runs [`Self::transform_request`].
+    fn transform_request_with_reasoning(&self, body: &mut serde_json::Value, reasoning: Option<bool>) -> Result<()> {
+        let _ = reasoning;
+        self.transform_request(body)
     }
 
     /// Transform the body of an embedding request before sending.
@@ -691,9 +782,10 @@ pub(crate) trait Provider: Send + Sync {
         Ok(())
     }
 
-    /// Rewrite an error built from an HTTP status reply before the caller sees it.
+    /// Rewrite an error from this provider's endpoint before the caller sees it.
     ///
-    /// The default implementation returns the error unchanged.
+    /// The client applies it to an error built from an HTTP status reply and to every error item
+    /// of an open chat stream. The default implementation returns the error unchanged.
     fn transform_error(&self, error: crate::error::LiterLlmError) -> crate::error::LiterLlmError {
         error
     }
@@ -750,37 +842,35 @@ pub(crate) trait Provider: Send + Sync {
     /// Returns `Ok(None)` to skip this event (continue reading the stream).
     /// Returns `Err` when the event cannot be parsed.
     fn parse_stream_event(&self, event_data: &str) -> Result<Option<crate::types::ChatCompletionChunk>> {
-        // ~keep An OpenAI-compatible provider may accept a stream (HTTP 200,
-        // `text/event-stream`) and then abort mid-stream by sending a `data:`
-        // line carrying an error object — `{"error": {"message": ..., "code":
-        // ..., "status_code": ...}}` — before closing the connection. Groq does
-        // this when a model emits a malformed tool call. The status lives in the
-        // payload, not the response code, so it must be recovered here.
-        //
-        // This check must run BEFORE deserialization: `ChatCompletionChunk`
-        // defaults every field (so providers may omit `id`/`choices`/etc. on
-        // legitimate events — see #155), which means an error object would
-        // otherwise decode into a valid-looking, content-free chunk and the
-        // failure would vanish, leaving callers awaiting content that is never
-        // sent.
-        //
-        // ~keep The error kind comes from `LiterLlmError::from_status`, the same
-        // classifier the HTTP path uses, so an error event is the same kind
-        // mid-stream as the same body in an HTTP reply. A payload status in
-        // 400..=599 goes to that classifier as is. A payload status outside that
-        // range keeps its raw number in a bad-request error. With no usable status,
-        // `status_for_error_kind` reads one from the error code or type.
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(event_data)
-            && let Some(err) = stream_error_event(&value, status_code_field(&value), self.reports_invalid_key_as_400())
-        {
-            return Err(err);
-        }
+        parse_openai_stream_event(event_data, self.reports_invalid_key_as_400())
+    }
 
-        serde_json::from_str::<crate::types::ChatCompletionChunk>(event_data)
-            .map(Some)
-            .map_err(|e| LiterLlmError::Streaming {
-                message: format!("failed to parse SSE data: {e}"),
-            })
+    /// Parse one event of an [`StreamFormat::AwsEventStream`] chat stream.
+    ///
+    /// `event_type` is the frame's `:event-type` header and `payload` its body. The default drops
+    /// the header and runs [`Provider::parse_stream_event`], so a provider whose events carry
+    /// everything they need in the payload parses them like any other stream event. Bedrock
+    /// overrides it because its event type selects the parse.
+    ///
+    /// Returns the same values as [`Provider::parse_stream_event`].
+    fn parse_eventstream_event(
+        &self,
+        event_type: &str,
+        payload: &str,
+    ) -> Result<Option<crate::types::ChatCompletionChunk>> {
+        let _ = event_type;
+        self.parse_stream_event(payload)
+    }
+
+    /// Whether this provider numbers EventStream tool calls by content block.
+    ///
+    /// Bedrock reports one content-block number per tool call across the whole stream, so the
+    /// event-stream reader turns those numbers into per-choice tool-call indices. A provider
+    /// that numbers its own tool calls, an adapter included, keeps its indices unchanged.
+    ///
+    /// Default: `false`.
+    fn numbers_eventstream_tool_calls_by_block(&self) -> bool {
+        false
     }
 
     /// Required terminal semantics for this provider's chat SSE stream.
@@ -795,6 +885,18 @@ pub(crate) trait Provider: Send + Sync {
     /// non-SSE framing (e.g. AWS Bedrock EventStream).
     fn stream_format(&self) -> StreamFormat {
         StreamFormat::Sse
+    }
+
+    /// Whether `model`'s chat stream uses the Anthropic wire format.
+    ///
+    /// The client then applies the Anthropic stream bookkeeping: it numbers tool calls
+    /// the way OpenAI does and merges the prompt usage of `message_start` with the
+    /// completion usage of `message_delta`. A provider that reaches the Anthropic API for
+    /// only some models (Vertex AI's Claude models) answers for the request model.
+    ///
+    /// Default: `false`.
+    fn stream_is_anthropic(&self, _model: &str) -> bool {
+        false
     }
 
     /// Whether every complete chat stream from this provider ends with an event that carries a
@@ -823,6 +925,43 @@ pub(crate) trait Provider: Send + Sync {
     /// another provider's reasoning blocks and strict OpenAI-compatible servers reject unknown
     /// message keys (#292). Anthropic overrides this and sends the blocks back.
     fn accepts_thinking_blocks(&self) -> bool {
+        false
+    }
+
+    /// Whether the provider's chat transform consumes `thought_signatures` on assistant
+    /// messages.
+    ///
+    /// Default: `false`. The client then removes the field from every message, since it
+    /// holds one Gemini provider's function-call signatures and strict OpenAI-compatible
+    /// servers reject unknown message keys (#292). Gemini and Vertex override this and
+    /// send the signatures back.
+    fn accepts_thought_signatures(&self) -> bool {
+        false
+    }
+
+    /// Whether the provider's chat transform consumes `cache_control` on system
+    /// messages, content parts and tool definitions.
+    ///
+    /// Default: `false`. The client then removes the field from the request body,
+    /// since strict OpenAI-compatible servers reject unknown message keys.
+    fn accepts_cache_control(&self) -> bool {
+        false
+    }
+
+    /// Whether the provider's chat transform consumes `cache_control` for `model`.
+    ///
+    /// Default: [`Provider::accepts_cache_control`]. A provider that serves both a
+    /// cache-capable and a non-capable model family over one instance answers for the
+    /// request model here, the same way [`Provider::stream_is_anthropic`] does.
+    fn accepts_cache_control_for(&self, _model: &str) -> bool {
+        self.accepts_cache_control()
+    }
+
+    /// Whether the provider's chat transform consumes `is_error` on tool messages.
+    ///
+    /// Default: `false`. The client then removes the field from the request body,
+    /// for the same reason as [`Provider::accepts_cache_control`].
+    fn accepts_tool_result_error(&self) -> bool {
         false
     }
 
@@ -889,6 +1028,7 @@ pub(crate) fn carry_extra_body(from: &mut serde_json::Value, to: &mut serde_json
     }
 }
 
+pub mod adapter;
 pub(crate) mod anthropic;
 pub(crate) mod azure;
 pub(crate) mod bedrock;
@@ -904,29 +1044,51 @@ pub(crate) mod network_rule;
 pub(crate) mod ollama;
 pub mod outbound_policy;
 pub(crate) mod rebased;
+mod registry;
 pub(crate) mod rerank_shape;
-#[cfg(any(feature = "native-http", feature = "wasm-http"))]
+// ~keep The stream tests exercise the numbering without an HTTP feature.
+#[cfg(any(feature = "native-http", feature = "wasm-http", test))]
 mod tool_call_numbering;
+pub(crate) mod tool_result;
+pub(crate) mod tool_schema;
 pub(crate) mod vertex;
 pub(crate) mod voyage;
 
-#[cfg(any(feature = "native-http", feature = "wasm-http"))]
+// ~keep The stream tests exercise the numbering without an HTTP feature.
+#[cfg(any(feature = "native-http", feature = "wasm-http", test))]
 pub(crate) use tool_call_numbering::ToolCallNumbering;
+
+pub(crate) use adapter::AdapterProvider;
+pub use adapter::ProviderAdapter;
+pub use registry::{ProviderRegistry, RegisteredProvider};
+pub use tool_schema::validate_tools;
 
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 pub(crate) use network_rule::NetworkRule;
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
 pub use outbound_policy::configure_outbound_client_builder;
+#[cfg(feature = "azure-auth")]
+pub(crate) use outbound_policy::credential_outbound_client;
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
+// ~keep The re-export is only reachable from feature-gated auth modules, so a WASM build
+// ~keep without those features compiles no caller.
+#[allow(unused_imports)]
 pub(crate) use outbound_policy::outbound_forbidden_from_reqwest;
+#[cfg(feature = "native-http")]
+pub(crate) use outbound_policy::resolve_policy;
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 pub(crate) use outbound_policy::validate_literal_host_for;
+#[cfg(any(feature = "native-http", feature = "wasm-http"))]
+pub(crate) use outbound_policy::validate_outbound_url_for;
+#[cfg(feature = "azure-auth")]
+pub(crate) use outbound_policy::validate_outbound_url_with_trusted_for;
 pub use outbound_policy::{
-    OutboundPolicy, current_policy, set_outbound_policy, validate_outbound_url, validate_outbound_url_sync,
+    OutboundPolicy, TrustedCredentialEndpoint, current_policy, set_outbound_policy, validate_outbound_url,
+    validate_outbound_url_sync, validate_outbound_url_with_trusted,
 };
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
 pub(crate) use outbound_policy::{
-    authenticated_outbound_client, configure_credential_free_outbound_client_builder, configure_rule_client_builder,
+    authenticated_outbound_client_for, configure_credential_free_outbound_client_builder, configure_rule_client_builder,
 };
 
 /// Built-in OpenAI provider.
@@ -981,6 +1143,15 @@ impl Provider for OpenAiProvider {
 
     fn strip_model_prefix<'m>(&self, model: &'m str) -> &'m str {
         model.strip_prefix("openai/").unwrap_or(model)
+    }
+
+    /// Reject a tool result carrying a non-text part.
+    ///
+    /// OpenAI's chat-completions `tool` message content takes a string or text parts
+    /// only; an image, document or audio part is a `BadRequest` naming it instead of
+    /// reaching the API to be rejected there. A plain string result is untouched.
+    fn transform_request(&self, body: &mut serde_json::Value) -> Result<()> {
+        crate::provider::tool_result::ensure_text_only_tool_results("OpenAI", body)
     }
 
     /// Hoist OpenAI audio response data into the `content` field.
@@ -1247,7 +1418,7 @@ impl Provider for ConfigDrivenProvider {
 }
 
 /// Find the registry entry named by a `provider/` prefix, by name or alias.
-fn registry_entry_for_prefix<'r>(reg: &'r ProviderRegistry, prefix: &str) -> Option<&'r ProviderEntry> {
+fn registry_entry_for_prefix<'r>(reg: &'r BuiltinRegistry, prefix: &str) -> Option<&'r ProviderEntry> {
     reg.providers
         .iter()
         .find(|e| e.config.name == prefix)
@@ -1275,24 +1446,30 @@ pub(crate) fn has_provider_prefix(model: &str) -> bool {
 
 /// A registry entry has a route of its own when it names a `base_url` and is not a
 /// complex provider (complex providers need dedicated auth and request code, matched
-/// by prefix before the registry lookup in [`detect_provider`]).
-fn has_route(reg: &ProviderRegistry, entry: &ProviderEntry) -> bool {
+/// by prefix before the registry lookup in `detect_provider_with`).
+fn has_route(reg: &BuiltinRegistry, entry: &ProviderEntry) -> bool {
     entry.config.base_url.is_some() && !reg.complex_providers.contains(&entry.config.name)
 }
 
-/// Like [`detect_provider`], but refuses a model whose `provider/` prefix names a registry
+/// Like `detect_provider_with`, but refuses a model whose `provider/` prefix names a registry
 /// provider that has no route.
 ///
 /// Such a model would otherwise fall back to [`OpenAiProvider`], sending another
 /// provider's requests to the OpenAI endpoint. Callers that have no `base_url` use this
-/// instead of [`detect_provider`] and fall back to OpenAI only on `Ok(None)`, which means
-/// the model names no registry provider at all.
+/// and fall back to OpenAI only on `Ok(None)`, which means the model names no provider at
+/// all. `registry`, when given, is the client's own registry.
 ///
 /// # Errors
 ///
 /// Returns [`LiterLlmError::BadRequest`] naming the provider and asking for a `base_url`.
+pub(crate) fn route_model_with(registry: Option<&ProviderRegistry>, model: &str) -> Result<Option<Box<dyn Provider>>> {
+    route_detected(model, detect_provider_with(registry, model))
+}
+
+/// `route_model_with` for a client with no registry of its own.
+#[cfg(test)]
 pub(crate) fn route_model(model: &str) -> Result<Option<Box<dyn Provider>>> {
-    route_detected(model, detect_provider(model))
+    route_model_with(None, model)
 }
 
 /// Like [`route_model`], but skips custom providers: only a built-in provider is selected.
@@ -1328,8 +1505,20 @@ fn route_detected(model: &str, detected: Option<Box<dyn Provider>>) -> Result<Op
 ///
 /// Returns [`LiterLlmError::BadRequest`] when the hint names a registry provider that has no
 /// route of its own.
+#[cfg(test)]
 pub(crate) fn route_hint(hint: &str) -> Result<Option<Box<dyn Provider>>> {
     route_hint_with(hint, route_model)
+}
+
+/// `route_hint` with `registry` consulted before the process-wide custom-provider registry, so a
+/// client can hint at a provider its own registry holds.
+///
+/// # Errors
+///
+/// Returns [`LiterLlmError::BadRequest`] when the hint names a registry provider that has no
+/// route of its own.
+pub(crate) fn route_hint_in(registry: Option<&ProviderRegistry>, hint: &str) -> Result<Option<Box<dyn Provider>>> {
+    route_hint_with(hint, |model| route_model_with(registry, model))
 }
 
 /// Like [`route_hint`], but selects only a built-in provider.
@@ -1345,11 +1534,11 @@ pub(crate) fn route_builtin_hint(hint: &str) -> Result<Option<Box<dyn Provider>>
     route_hint_with(hint, route_builtin_model)
 }
 
-/// Selects the provider that a model name designates.
-type ModelRoute = fn(&str) -> Result<Option<Box<dyn Provider>>>;
-
 /// The hint read as a model name first, then a bare hint read as the `hint/` prefix.
-fn route_hint_with(hint: &str, route: ModelRoute) -> Result<Option<Box<dyn Provider>>> {
+fn route_hint_with(
+    hint: &str,
+    route: impl Fn(&str) -> Result<Option<Box<dyn Provider>>>,
+) -> Result<Option<Box<dyn Provider>>> {
     if let Some(provider) = route(hint)? {
         return Ok(Some(provider));
     }
@@ -1383,7 +1572,7 @@ pub(crate) fn join_url(base_url: &str, endpoint_path: &str) -> String {
 }
 
 /// The refusal for a model whose `provider/` prefix names a registry entry with no route.
-fn unrouted_provider_error(reg: &ProviderRegistry, model: &str) -> Option<LiterLlmError> {
+fn unrouted_provider_error(reg: &BuiltinRegistry, model: &str) -> Option<LiterLlmError> {
     let (prefix, _) = model.split_once('/')?;
     let entry = registry_entry_for_prefix(reg, prefix)?;
     if has_route(reg, entry) {
@@ -1395,6 +1584,7 @@ fn unrouted_provider_error(reg: &ProviderRegistry, model: &str) -> Option<LiterL
             entry.config.name
         ),
         status: 400,
+        upstream: None,
     })
 }
 
@@ -1406,25 +1596,37 @@ fn unrouted_provider_error(reg: &ProviderRegistry, model: &str) -> Option<LiterL
 ///
 /// # Errors
 ///
-/// Returns [`LiterLlmError::BadRequest`] naming the provider and the endpoint and asking for
-/// a `base_url`.
+/// [`LiterLlmError::EndpointNotSupported`] for the batch, files and responses routes: their
+/// clients send OpenAI's path and body, and a provider whose own API is not OpenAI-compatible
+/// has no equivalent, so no `base_url` makes them work. Otherwise
+/// [`LiterLlmError::BadRequest`] naming the provider and the endpoint and asking for a
+/// `base_url`.
 pub(crate) fn refuse_unrouted_endpoint(provider: &dyn Provider, endpoint: Endpoint) -> Result<()> {
     if !provider.unrouted_endpoints().contains(&endpoint) {
         return Ok(());
     }
-    Err(LiterLlmError::BadRequest {
-        message: format!(
-            "provider `{}` has no built-in route for {}; set base_url to its endpoint",
-            provider.name(),
-            endpoint.as_str()
-        ),
-        status: 400,
-    })
+    match endpoint {
+        Endpoint::Batch | Endpoint::Files | Endpoint::Responses => Err(LiterLlmError::EndpointNotSupported {
+            endpoint: endpoint.as_str().to_owned(),
+            provider: provider.name().to_owned(),
+        }),
+        _ => Err(LiterLlmError::BadRequest {
+            message: format!(
+                "provider `{}` has no built-in route for {}; set base_url to its endpoint",
+                provider.name(),
+                endpoint.as_str()
+            ),
+            status: 400,
+            upstream: None,
+        }),
+    }
 }
 
-/// Detect which provider to use based on model name.
+/// Detect which provider to use based on model name, for a client with no registry of its own.
 ///
-/// Strategy:
+/// A client's own [`ProviderRegistry`] is consulted before the process-wide custom-provider
+/// registry through `detect_provider_with`, which is what the client calls. Then:
+///
 /// 1. OpenAI hardcoded patterns (gpt-*, o1-*, text-embedding-*, …).
 /// 2. Anthropic: `claude-*` model names or `anthropic/` prefix.
 /// 3. Azure: `azure/` prefix.
@@ -1436,14 +1638,27 @@ pub(crate) fn refuse_unrouted_endpoint(provider: &dyn Provider, endpoint: Endpoi
 /// 9. Walk all registry entries and check their `model_prefixes`.
 ///
 /// Returns `None` when no built-in provider matches.  Callers without a `base_url` use
-/// [`route_model`], which refuses a registry provider that has no route before the caller
+/// `route_model_with`, which refuses a registry provider that has no route before the caller
 /// defaults to [`OpenAiProvider`].
 ///
 /// Complex providers (those listed in `complex_providers` in providers.json)
 /// are excluded from config-driven routing because they require custom
 /// auth/request logic beyond simple bearer tokens.
+#[cfg(test)]
 pub(crate) fn detect_provider(model: &str) -> Option<Box<dyn Provider>> {
-    custom::detect_custom_provider(model).or_else(|| detect_builtin_provider(model))
+    detect_provider_with(None, model)
+}
+
+/// `detect_provider`, with a client's own registry consulted before the process-wide one.
+///
+/// This is the entry point the client uses; the one-argument `detect_provider` is the test
+/// shortcut for a client with no registry.
+///
+/// The order is `registry`, then the process-wide custom-provider registry, then the built-in
+/// providers, so a client can route a prefix the process-wide registry does not claim and a
+/// global registration still answers a client that has no entry for the model.
+pub(crate) fn detect_provider_with(registry: Option<&ProviderRegistry>, model: &str) -> Option<Box<dyn Provider>> {
+    custom::detect_custom_provider_with(registry, model).or_else(|| detect_builtin_provider(model))
 }
 
 /// Detect the built-in provider that a model name designates, skipping custom providers.
@@ -1698,39 +1913,112 @@ mod tests {
         );
     }
 
-    /// `OpenAiProvider::transform_request` is a no-op — the wire body is exactly what
-    /// serde produces from the typed `Message`/`ToolMessage` API. Asserts the exact
-    /// serialized JSON shape of a `Parts` tool result: OpenAI's chat-completions
-    /// `content` array accepts `image_url` parts inside a tool message verbatim.
+    /// OpenAI's chat-completions `tool` message takes text only. A plain string is
+    /// the wire body exactly as serde produces it: `transform_request` leaves it be.
     #[test]
-    fn openai_tool_result_image_part_serializes_to_exact_content_array() {
-        use crate::types::{ContentPart, Message, ToolMessage, UserContent};
+    fn openai_tool_result_plain_string_is_forwarded_exactly() {
+        use crate::types::{Message, ToolMessage};
 
         let message = Message::Tool(ToolMessage {
-            content: UserContent::Parts(vec![
-                ContentPart::text("Here is a screenshot:"),
-                ContentPart::image_data_url("data:image/png;base64,abc123"),
-            ]),
-            tool_call_id: "call_shot".into(),
+            content: "Sunny, 22°C".into(),
+            tool_call_id: "call_weather".into(),
             name: None,
+            is_error: None,
         });
         let mut body = json!({"model": "gpt-4o", "messages": [message]});
 
         OpenAiProvider
             .transform_request(&mut body)
-            .expect("transform_request should not fail");
+            .expect("a plain string tool result is accepted");
 
         assert_eq!(
             body["messages"][0],
             json!({
                 "role": "tool",
-                "content": [
-                    {"type": "text", "text": "Here is a screenshot:"},
-                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc123"}}
-                ],
-                "tool_call_id": "call_shot"
+                "content": "Sunny, 22°C",
+                "tool_call_id": "call_weather"
             })
         );
+    }
+
+    /// A text-only parts array is already the shape OpenAI accepts, so it passes
+    /// through unchanged.
+    #[test]
+    fn openai_tool_result_text_parts_pass_through() {
+        use crate::types::{ContentPart, Message, ToolMessage, UserContent};
+
+        let message = Message::Tool(ToolMessage {
+            content: UserContent::Parts(vec![
+                ContentPart::text("Screenshot taken. "),
+                ContentPart::text("Saved as shot.png."),
+            ]),
+            tool_call_id: "call_shot".into(),
+            name: None,
+            is_error: None,
+        });
+        let mut body = json!({"model": "gpt-4o", "messages": [message]});
+
+        OpenAiProvider
+            .transform_request(&mut body)
+            .expect("text-only parts are accepted");
+
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "Screenshot taken. "},
+                {"type": "text", "text": "Saved as shot.png."}
+            ])
+        );
+    }
+
+    /// Revert line: drop the `OpenAiProvider::transform_request` impl (or its
+    /// `ensure_text_only_tool_results` call) to let the image part reach the API.
+    #[test]
+    fn openai_tool_result_non_text_part_is_a_bad_request() {
+        use crate::types::{AudioContent, ContentPart, DocumentContent, Message, ToolMessage, UserContent};
+
+        let parts = [
+            ContentPart::image_data_url("data:image/png;base64,abc123"),
+            ContentPart::Document {
+                document: DocumentContent {
+                    data: "JVBERi0xLjQ=".into(),
+                    media_type: "application/pdf".into(),
+                },
+                cache_control: None,
+            },
+            ContentPart::InputAudio {
+                input_audio: AudioContent {
+                    data: "UklGRg==".into(),
+                    format: "wav".into(),
+                },
+                cache_control: None,
+            },
+        ];
+        for part in parts {
+            let expected = match &part {
+                ContentPart::ImageUrl { .. } => "image_url",
+                ContentPart::Document { .. } => "document",
+                _ => "input_audio",
+            };
+            let message = Message::Tool(ToolMessage {
+                content: UserContent::Parts(vec![ContentPart::text("Here:"), part]),
+                tool_call_id: "call_mix".into(),
+                name: None,
+                is_error: None,
+            });
+            let mut body = json!({"model": "gpt-4o", "messages": [message]});
+
+            let err = OpenAiProvider
+                .transform_request(&mut body)
+                .expect_err("OpenAI tool messages are text-only");
+            assert!(
+                matches!(err, crate::error::LiterLlmError::BadRequest { status: 400, .. }),
+                "got: {err:?}"
+            );
+            let message = err.to_string();
+            assert!(message.contains("OpenAI"), "got: {message}");
+            assert!(message.contains(expected), "expected `{expected}` in: {message}");
+        }
     }
 
     #[test]
@@ -2263,7 +2551,7 @@ mod route_model_tests {
 
     fn refusal(model: &str) -> String {
         match route_model(model) {
-            Err(LiterLlmError::BadRequest { message, status }) => {
+            Err(LiterLlmError::BadRequest { message, status, .. }) => {
                 assert_eq!(status, 400, "{model}: refusal must be a 400");
                 message
             }
@@ -2329,11 +2617,11 @@ mod route_model_tests {
         }
     }
 
-    fn synthetic_registry(providers: serde_json::Value, complex: &[&str]) -> ProviderRegistry {
+    fn synthetic_registry(providers: serde_json::Value, complex: &[&str]) -> BuiltinRegistry {
         let raw: ProviderRegistryRaw =
             serde_json::from_value(serde_json::json!({"providers": providers, "complex_providers": complex}))
                 .expect("synthetic registry should parse");
-        ProviderRegistry::from_raw(raw)
+        BuiltinRegistry::from_raw(raw)
     }
 
     #[test]
@@ -2341,7 +2629,7 @@ mod route_model_tests {
         let reg = synthetic_registry(serde_json::json!([{"name": "plain", "aliases": ["plain_alias"]}]), &[]);
         for model in ["plain/m", "plain_alias/m"] {
             match unrouted_provider_error(&reg, model) {
-                Some(LiterLlmError::BadRequest { message, status }) => {
+                Some(LiterLlmError::BadRequest { message, status, .. }) => {
                     assert_eq!(status, 400, "{model}");
                     assert!(message.contains("`plain`") && message.contains("base_url"), "{message}");
                 }
@@ -2352,7 +2640,7 @@ mod route_model_tests {
 
     /// The provider that a registry entry builds, as the router builds it.
     fn provider_for(providers: serde_json::Value, name: &str) -> ConfigDrivenProvider {
-        let reg: &'static ProviderRegistry = Box::leak(Box::new(synthetic_registry(providers, &[])));
+        let reg: &'static BuiltinRegistry = Box::leak(Box::new(synthetic_registry(providers, &[])));
         let entry = reg
             .providers
             .iter()
@@ -2373,7 +2661,7 @@ mod route_model_tests {
         );
         for endpoint in [Endpoint::Search, Endpoint::Audio] {
             match refuse_unrouted_endpoint(&mixed, endpoint) {
-                Err(LiterLlmError::BadRequest { message, status }) => {
+                Err(LiterLlmError::BadRequest { message, status, .. }) => {
                     assert_eq!(status, 400);
                     assert_eq!(
                         message,
@@ -2396,6 +2684,35 @@ mod route_model_tests {
         assert!(refuse_unrouted_endpoint(&other, Endpoint::Search).is_ok());
     }
 
+    /// The OpenAI-shaped batch, files and responses routes are refused as
+    /// [`LiterLlmError::EndpointNotSupported`], not as a `base_url` hint: no `base_url` gives
+    /// a native API the request mapping those clients send.
+    #[test]
+    fn openai_shaped_routes_listed_as_unrouted_are_endpoint_not_supported() {
+        let native = provider_for(
+            serde_json::json!([{
+                "name": "native",
+                "base_url": "https://native.example/v1",
+                "no_route_endpoints": ["batch", "files", "responses"]
+            }]),
+            "native",
+        );
+        for (endpoint, name) in [
+            (Endpoint::Batch, "batch"),
+            (Endpoint::Files, "files"),
+            (Endpoint::Responses, "responses"),
+        ] {
+            match refuse_unrouted_endpoint(&native, endpoint) {
+                Err(LiterLlmError::EndpointNotSupported { endpoint, provider }) => {
+                    assert_eq!(endpoint, name);
+                    assert_eq!(provider, "native");
+                }
+                other => panic!("{endpoint:?}: expected EndpointNotSupported, got {other:?}"),
+            }
+        }
+        assert!(refuse_unrouted_endpoint(&native, Endpoint::Chat).is_ok());
+    }
+
     fn builtin(name: &str) -> Box<dyn Provider> {
         let model = if name == "openai" {
             "gpt-4o".to_owned()
@@ -2403,6 +2720,30 @@ mod route_model_tests {
             format!("{name}/m")
         };
         detect_builtin_provider(&model).expect("shipped provider should route")
+    }
+
+    /// A provider with a native API lists the OpenAI batch, files and responses routes as
+    /// unrouted, and still answers chat.
+    #[test]
+    fn native_api_providers_refuse_the_openai_batch_files_and_responses_routes() {
+        for provider in ["anthropic", "bedrock", "vertex_ai", "google_ai", "cohere", "ollama"] {
+            for endpoint in [Endpoint::Batch, Endpoint::Files, Endpoint::Responses] {
+                match refuse_unrouted_endpoint(builtin(provider).as_ref(), endpoint) {
+                    Err(LiterLlmError::EndpointNotSupported {
+                        endpoint: refused_endpoint,
+                        provider: refused_provider,
+                    }) => {
+                        assert_eq!(refused_endpoint, endpoint.as_str());
+                        assert_eq!(refused_provider, provider);
+                    }
+                    other => panic!("{provider} {endpoint:?}: expected EndpointNotSupported, got {other:?}"),
+                }
+            }
+            assert!(
+                refuse_unrouted_endpoint(builtin(provider).as_ref(), Endpoint::Chat).is_ok(),
+                "{provider}"
+            );
+        }
     }
 
     #[test]
@@ -2573,5 +2914,65 @@ mod route_model_tests {
     fn model_that_names_no_registry_provider_is_left_to_the_caller() {
         assert!(route_model("some-random-model").expect("no refusal").is_none());
         assert!(route_model("not-a-provider/model").expect("no refusal").is_none());
+    }
+}
+
+#[cfg(test)]
+mod tool_schema_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::provider::tool_schema::{adapt_for_provider, representative_schema};
+
+    fn request(strict: bool) -> serde_json::Value {
+        json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "strict": strict,
+                    "parameters": representative_schema()
+                }
+            }]
+        })
+    }
+
+    #[test]
+    fn openai_strict_closes_and_requires_every_object_on_the_wire() {
+        let mut body = request(true);
+        adapt_for_provider(&OpenAiProvider, &mut body, "gpt-4o").expect("the schema is representable");
+        OpenAiProvider
+            .transform_request(&mut body)
+            .expect("transform_request should not fail");
+
+        let parameters = &body["tools"][0]["function"]["parameters"];
+        assert_eq!(parameters["additionalProperties"], false);
+        assert_eq!(parameters["required"], json!(["either", "home", "mode", "pet"]));
+        assert!(parameters.get("$schema").is_none(), "`$schema` is dropped");
+        assert_eq!(parameters["properties"]["home"]["additionalProperties"], false);
+        assert_eq!(parameters["properties"]["home"]["required"], json!(["city"]));
+        assert_eq!(parameters["$defs"]["Pet"]["additionalProperties"], false);
+        assert_eq!(parameters["$defs"]["Pet"]["required"], json!(["age", "name"]));
+        assert_eq!(
+            parameters["properties"]["pet"]["anyOf"],
+            json!([{"$ref": "#/$defs/Pet"}, {"type": "null"}])
+        );
+        assert_eq!(
+            parameters["properties"]["home"]["properties"]["city"]["type"],
+            json!(["string", "null"])
+        );
+    }
+
+    #[test]
+    fn openai_without_strict_sends_the_schema_as_written() {
+        let mut body = request(false);
+        adapt_for_provider(&OpenAiProvider, &mut body, "gpt-4o").expect("the schema needs no adaptation");
+        OpenAiProvider
+            .transform_request(&mut body)
+            .expect("transform_request should not fail");
+
+        assert_eq!(body["tools"][0]["function"]["parameters"], representative_schema());
     }
 }

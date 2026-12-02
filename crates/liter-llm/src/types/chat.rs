@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::common::{
-    AssistantMessage, ChatCompletionTool, Message, ResponseFormat, StopSequence, ThinkingBlock, ToolChoice, ToolType,
-    Usage,
+    AssistantMessage, ChatCompletionTool, CitationEntry, Message, ResponseFormat, ServerToolBlock, StopSequence,
+    ThinkingBlock, ToolChoice, ToolType, Usage,
 };
 use crate::cost;
 
@@ -222,7 +222,13 @@ pub struct StreamOptions {
 /// Chat completion response from the API.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatCompletionResponse {
-    /// Unique identifier for this response.
+    /// Unique identifier for this response; empty when the server omits it, in
+    /// which case it is not unique across responses.
+    ///
+    // ~keep `#[serde(default)]`: OpenVINO Model Server 2026.4.1 omits `id`
+    // from its non-stream completion (#512), as the streaming chunk path
+    // already tolerates.
+    #[serde(default)]
     pub id: String,
     /// Always `"chat.completion"` from OpenAI-compatible APIs.  Stored as a
     /// plain `String` so non-standard provider values do not break deserialization.
@@ -264,17 +270,7 @@ impl ChatCompletionResponse {
     #[cfg_attr(alef, alef(skip))]
     #[must_use]
     pub fn estimated_cost(&self) -> Option<f64> {
-        let usage = self.usage.as_ref()?;
-        let details = usage.prompt_tokens_details.as_ref();
-        let cached = details.map_or(0, |d| d.cached_tokens);
-        let created = details.map_or(0, |d| d.cache_creation_tokens);
-        cost::completion_cost_with_cache_details(
-            &self.model,
-            usage.prompt_tokens,
-            cached,
-            created,
-            usage.completion_tokens,
-        )
+        cost::usage_cost(&self.model, self.usage.as_ref()?)
     }
 }
 
@@ -379,6 +375,10 @@ pub struct StreamChoice {
     /// Index of this choice in the choices array.
     pub index: u32,
     /// Incremental update to the message (content, tool calls, etc.).
+    ///
+    // ~keep A chunk without a `delta` (an index-only event) decodes to an empty delta, as
+    // ~keep the previous RustBridge-backed Swift value did, instead of failing the stream.
+    #[serde(default)]
     pub delta: StreamDelta,
     /// Why the stream ended (present only in final chunk).
     pub finish_reason: Option<FinishReason>,
@@ -412,10 +412,28 @@ pub struct StreamDelta {
     /// [`crate::types::AssistantMessage::thinking_blocks`] of the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_blocks: Option<Vec<ThinkingBlock>>,
+    /// Fragments of blocks a provider ran on its own side (Anthropic `server_tool_use`
+    /// and its results). Merge them by `index` as [`crate::types::ServerToolBlock`]
+    /// describes (in Rust, with [`crate::types::ChatStreamAccumulator`]), and set the merged
+    /// blocks as [the turn's server tool blocks](crate::types::AssistantMessage::server_tool_blocks).
+    /// When merging by hand, parse the fragment strings into the block's `input` once the
+    /// stream ends, as the accumulator does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_tool_blocks: Option<Vec<ServerToolBlock>>,
+    /// Citations returned in this chunk, in order. Each entry carries the citation as
+    /// compact JSON text; [`crate::types::ChatStreamAccumulator`] records its text block
+    /// offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citations: Option<Vec<CitationEntry>>,
 }
 
 /// A streaming tool call being built incrementally.
+///
+/// Deserialized through [`StreamToolCallWire`] so a fragment without an `index` decodes as
+/// zero without a field-level `#[serde(default)]`: alef reads that attribute as an optional
+/// binding field, which would turn the Java `int` into a nullable `Integer`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StreamToolCallWire")]
 pub struct StreamToolCall {
     /// Index of this tool call in the tool_calls array.
     pub index: u32,
@@ -428,6 +446,38 @@ pub struct StreamToolCall {
     /// Partial function name and arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function: Option<StreamFunctionCall>,
+    /// Provider-specific signature that must go back with the call on the next turn
+    /// (Gemini `thoughtSignature`). Merge it into the matching entry of the assistant
+    /// message's thought-signature list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
+}
+
+/// The wire form of [`StreamToolCall`]: a fragment without an `index` starts at zero.
+#[derive(Deserialize)]
+struct StreamToolCallWire {
+    #[serde(default)]
+    index: u32,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, rename = "type")]
+    call_type: Option<ToolType>,
+    #[serde(default)]
+    function: Option<StreamFunctionCall>,
+    #[serde(default)]
+    thought_signature: Option<String>,
+}
+
+impl From<StreamToolCallWire> for StreamToolCall {
+    fn from(wire: StreamToolCallWire) -> Self {
+        Self {
+            index: wire.index,
+            id: wire.id,
+            call_type: wire.call_type,
+            function: wire.function,
+            thought_signature: wire.thought_signature,
+        }
+    }
 }
 
 /// Partial function call details in a stream.
@@ -493,6 +543,22 @@ mod tests {
         assert_eq!(chunk.model, "");
         assert!(chunk.choices.is_empty());
         assert!(chunk.usage.is_none());
+    }
+
+    #[test]
+    fn chat_completion_response_deserializes_without_id() {
+        // ~keep OpenVINO Model Server 2026.4.1 non-stream reply (#512) omits
+        // `id`, so the field must default rather than fail the parse.
+        let payload = r#"{"object":"chat.completion","created":1750000000,"model":"ovms-chat","choices":[{"index":0,"message":{"role":"assistant","content":"Hello there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}"#;
+        let response: ChatCompletionResponse =
+            serde_json::from_str(payload).expect("completion lacking `id` must parse");
+
+        assert_eq!(response.id, "");
+        assert_eq!(response.created, 1750000000);
+        assert_eq!(response.model, "ovms-chat");
+        assert_eq!(response.choices.len(), 1);
+        assert_eq!(response.choices[0].message.text().as_deref(), Some("Hello there"));
+        assert_eq!(response.usage.as_ref().map(|usage| usage.total_tokens), Some(11));
     }
 
     #[test]
@@ -611,6 +677,27 @@ mod tests {
             .estimated_cost()
             .expect("cost estimation should succeed for known model");
         assert!((a - b).abs() < 1e-12);
+    }
+
+    #[test]
+    fn estimated_cost_prices_cache_creation_tokens() {
+        let resp = make_response(
+            "claude-haiku-4-5",
+            Usage {
+                prompt_tokens: 1_000,
+                completion_tokens: 200,
+                total_tokens: 1_200,
+                prompt_tokens_details: Some(PromptTokensDetails {
+                    cached_tokens: 300,
+                    cache_creation_tokens: 100,
+                    audio_tokens: 0,
+                }),
+                completion_tokens_details: None,
+            },
+        );
+        let expected = 600.0 * 1e-6 + 300.0 * 1e-7 + 100.0 * 1.25e-6 + 200.0 * 5e-6;
+        let actual = resp.estimated_cost().expect("claude-haiku-4-5 must be priceable");
+        assert!((actual - expected).abs() < 1e-12, "expected {expected}, got {actual}");
     }
 
     #[test]
@@ -739,6 +826,19 @@ mod tests {
     /// Absent optional fields must stay absent from the wire body — emitting
     /// them as explicit nulls makes providers that validate strictly reject
     /// an otherwise ordinary request.
+    #[test]
+    fn a_stream_choice_without_a_delta_decodes_to_an_empty_delta() {
+        let choice: StreamChoice = serde_json::from_str(r#"{"index":0}"#).expect("choice decodes");
+        assert_eq!(choice.delta, StreamDelta::default());
+    }
+
+    #[test]
+    fn a_streamed_tool_call_without_an_index_starts_at_zero() {
+        let delta: StreamDelta =
+            serde_json::from_str(r#"{"tool_calls":[{"function":{"arguments":"{}"}}]}"#).expect("delta decodes");
+        assert_eq!(delta.tool_calls.expect("tool calls")[0].index, 0);
+    }
+
     #[test]
     fn chat_request_omits_absent_optional_fields() {
         let req = ChatCompletionRequest {

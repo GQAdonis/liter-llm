@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use super::{
-    convert_user_content_to_gemini, reasoning_effort_to_thinking_budget, transform_gemini_embed_request,
-    translate_tool_choice,
+    convert_user_content_to_gemini, gemini_response::THOUGHT_SIGNATURE_SEPARATOR, reasoning_effort_to_thinking_budget,
+    transform_gemini_embed_request, translate_tool_choice,
 };
 use crate::error::Result;
+use crate::provider::tool_result::{base64_data_url, unsupported_part};
 
 /// Convert an OpenAI-style chat request to Gemini `generateContent` format.
 ///
@@ -16,6 +17,10 @@ use crate::error::Result;
 /// - System messages → `systemInstruction.parts[]`.
 /// - Assistant role → `model` role.
 /// - Tool calls → `functionCall` parts; tool results → `functionResponse` parts.
+///   A text-only tool result goes into `response.result` as before; image, document
+///   and audio parts become `inlineData`/`fileData` entries in `functionResponse.parts`
+///   (with a `$ref` from `response.result`), and any other part type is a `BadRequest`
+///   naming it.
 /// - Generation parameters → `generationConfig`.
 /// - Multimodal content arrays → Gemini's `inlineData` / `fileData` format.
 /// - `response_format` → `generationConfig.responseMimeType`.
@@ -46,7 +51,7 @@ pub(crate) fn transform_gemini_request(body: &mut Value) -> Result<()> {
         })
         .unwrap_or_default();
 
-    let (system_parts, contents) = convert_messages(&messages);
+    let (system_parts, contents) = convert_messages(&messages)?;
     let gen_config = generation_config(body);
     let mut tools_value = function_declarations(body);
     let tool_config = translate_tool_choice(body.get("tool_choice"));
@@ -82,7 +87,7 @@ pub(crate) fn transform_gemini_request(body: &mut Value) -> Result<()> {
 
 /// Split OpenAI messages into Gemini `systemInstruction` parts and `contents`;
 /// unknown roles are dropped.
-fn convert_messages(messages: &[Value]) -> (Vec<Value>, Vec<Value>) {
+fn convert_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Value>)> {
     let mut system_parts: Vec<Value> = vec![];
     let mut contents: Vec<Value> = vec![];
     let mut call_names: HashMap<&str, &str> = HashMap::new();
@@ -92,11 +97,7 @@ fn convert_messages(messages: &[Value]) -> (Vec<Value>, Vec<Value>) {
         let content = msg.get("content");
 
         match role {
-            "system" | "developer" => {
-                if let Some(text) = content.and_then(|c| c.as_str()) {
-                    system_parts.push(json!({"text": text}));
-                }
-            }
+            "system" | "developer" => system_parts.extend(text_parts(content)),
             "user" => {
                 let parts = convert_user_content_to_gemini(content);
                 contents.push(json!({"role": "user", "parts": parts}));
@@ -105,24 +106,12 @@ fn convert_messages(messages: &[Value]) -> (Vec<Value>, Vec<Value>) {
                 record_call_names(msg, &mut call_names);
                 contents.push(model_message(msg, content));
             }
-            "tool" => {
-                let name = tool_result_name(msg, &call_names);
-                let result_content = content.cloned().unwrap_or(json!(null));
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{
-                        "functionResponse": {
-                            "name": name,
-                            "response": {"result": result_content}
-                        }
-                    }]
-                }));
-            }
+            "tool" => contents.push(tool_result_message(msg, &call_names)?),
             _ => {}
         }
     }
 
-    (system_parts, contents)
+    Ok((system_parts, contents))
 }
 
 /// Remember the function name of each tool call in an assistant message, keyed by call `id`.
@@ -151,29 +140,175 @@ fn tool_result_name<'a>(msg: &'a Value, call_names: &HashMap<&str, &'a str>) -> 
         .unwrap_or("tool")
 }
 
+/// A `tool` message as a Gemini `functionResponse` part.
+fn tool_result_message(msg: &Value, call_names: &HashMap<&str, &str>) -> Result<Value> {
+    let name = tool_result_name(msg, call_names);
+    let (result, media) = gemini_tool_result(msg.get("content"))?;
+    let mut function_response = json!({"name": name, "response": {"result": result}});
+    if !media.is_empty() {
+        function_response["parts"] = json!(media);
+    }
+    Ok(json!({"role": "user", "parts": [{"functionResponse": function_response}]}))
+}
+
+/// Split a tool result into `functionResponse.response.result` and the
+/// `functionResponse.parts` that carry its media.
+///
+/// A text-only result keeps the shape it had before: the content value goes into
+/// `result` unchanged. For a result with media, the text parts are joined into
+/// `result.text` and each media part becomes an `inlineData` (bytes) or `fileData`
+/// (remote URL) part under a `tool_result_<n>` display name, which `result.media`
+/// references with `{"$ref": ...}` — Gemini's documented multimodal
+/// function-response form. An `input_audio` part maps to `audio/<format>`
+/// inline data. ~keep
+fn gemini_tool_result(content: Option<&Value>) -> Result<(Value, Vec<Value>)> {
+    let Some(parts) = content.and_then(Value::as_array) else {
+        return Ok((content.cloned().unwrap_or(json!(null)), vec![]));
+    };
+
+    let mut texts = String::new();
+    let mut media: Vec<(String, Value)> = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => texts.push_str(part.get("text").and_then(Value::as_str).unwrap_or("")),
+            Some(part_type @ ("image_url" | "document" | "input_audio")) => {
+                let display_name = format!("tool_result_{index}");
+                media.push((display_name.clone(), gemini_media_part(part_type, part, &display_name)));
+            }
+            other => return Err(unsupported_part("Gemini", other)),
+        }
+    }
+
+    if media.is_empty() {
+        return Ok((content.cloned().unwrap_or(json!(null)), vec![]));
+    }
+
+    let mut result = serde_json::Map::new();
+    if !texts.is_empty() {
+        result.insert("text".into(), json!(texts));
+    }
+    let references: Vec<Value> = media.iter().map(|(name, _)| json!({"$ref": name})).collect();
+    result.insert("media".into(), Value::Array(references));
+    let parts = media.into_iter().map(|(_, part)| part).collect();
+    Ok((Value::Object(result), parts))
+}
+
+/// One `functionResponse.parts[]` entry for a non-text tool-result part.
+fn gemini_media_part(part_type: &str, part: &Value, display_name: &str) -> Value {
+    match part_type {
+        "image_url" => {
+            let url = part.pointer("/image_url/url").and_then(Value::as_str).unwrap_or("");
+            if let Some((mime_type, data)) = base64_data_url(url) {
+                json!({
+                    "inlineData": {
+                        "mimeType": mime_type,
+                        "data": data,
+                        "displayName": display_name
+                    }
+                })
+            } else {
+                json!({
+                    "fileData": {
+                        "mimeType": "image/jpeg",
+                        "fileUri": url,
+                        "displayName": display_name
+                    }
+                })
+            }
+        }
+        "document" => {
+            let data = part.pointer("/document/data").and_then(Value::as_str).unwrap_or("");
+            let mime_type = part
+                .pointer("/document/media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("application/pdf");
+            json!({
+                "inlineData": {
+                    "mimeType": mime_type,
+                    "data": data,
+                    "displayName": display_name
+                }
+            })
+        }
+        _ => {
+            let data = part.pointer("/input_audio/data").and_then(Value::as_str).unwrap_or("");
+            let format = part
+                .pointer("/input_audio/format")
+                .and_then(Value::as_str)
+                .unwrap_or("wav");
+            json!({
+                "inlineData": {
+                    "mimeType": format!("audio/{format}"),
+                    "data": data,
+                    "displayName": display_name
+                }
+            })
+        }
+    }
+}
+
+/// The non-empty text of a message's `content`, given as a string or as an array of
+/// `{"type": "text"}` parts, as Gemini text parts.
+fn text_parts(content: Option<&Value>) -> Vec<Value> {
+    let texts: Vec<&str> = match content {
+        Some(Value::String(text)) => vec![text],
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => vec![],
+    };
+    texts
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .map(|text| json!({"text": text}))
+        .collect()
+}
+
 /// An assistant turn as a Gemini `model` turn: non-empty text plus one
 /// `functionCall` part per tool call, or a single empty text part.
 fn model_message(msg: &Value, content: Option<&Value>) -> Value {
-    let mut parts: Vec<Value> = vec![];
-    if let Some(text) = content.and_then(|c| c.as_str())
-        && !text.is_empty()
-    {
-        parts.push(json!({"text": text}));
-    }
+    let mut parts = text_parts(content);
     if let Some(tool_calls) = msg.get("tool_calls").and_then(|t| t.as_array()) {
-        for tc in tool_calls {
-            parts.push(json!({
+        for (index, tc) in tool_calls.iter().enumerate() {
+            let mut part = json!({
                 "functionCall": {
                     "name": tc.pointer("/function/name"),
                     "args": function_call_args(tc)
                 }
-            }));
+            });
+            // ~keep Gemini 3 requires the `thoughtSignature` from the returned
+            // `functionCall` part to come back alongside the replayed part (#513).
+            if let Some(signature) = thought_signature(msg, index, tc) {
+                part["thoughtSignature"] = json!(signature);
+            }
+            parts.push(part);
         }
     }
     if parts.is_empty() {
         parts.push(json!({"text": ""}));
     }
     json!({"role": "model", "parts": parts})
+}
+
+/// The Gemini `thoughtSignature` to replay for the tool call at `index`: the
+/// message's `thought_signatures` entry, or the signature an older version encoded
+/// in the call id (#513).
+fn thought_signature<'a>(msg: &'a Value, index: usize, tc: &'a Value) -> Option<&'a str> {
+    let from_message = msg
+        .get("thought_signatures")
+        .and_then(Value::as_array)
+        .and_then(|signatures| signatures.get(index))
+        .and_then(Value::as_str)
+        .filter(|signature| !signature.is_empty());
+    from_message.or_else(|| {
+        tc.get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.split_once(THOUGHT_SIGNATURE_SEPARATOR))
+            .map(|(_, signature)| signature)
+            .filter(|signature| !signature.is_empty())
+    })
 }
 
 /// Parse a tool call's JSON `arguments` string into `functionCall.args`,

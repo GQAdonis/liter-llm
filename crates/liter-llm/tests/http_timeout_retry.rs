@@ -453,7 +453,9 @@ async fn the_connect_timeout_option_reaches_the_client() {
 
 fn assert_zero_connect_timeout_error<T>(result: liter_llm::Result<T>, entry_point: &str) {
     match result.err() {
-        Some(LiterLlmError::BadRequest { message, status: 400 }) => {
+        Some(LiterLlmError::BadRequest {
+            message, status: 400, ..
+        }) => {
             assert!(
                 message.contains("connect_timeout"),
                 "{entry_point}: message = {message}"
@@ -515,6 +517,7 @@ fn a_zero_connect_timeout_is_an_error_in_the_llm_config() {
         ..Default::default()
     }
     .into_client_builder()
+    .expect("the config maps")
     .build();
     assert_zero_connect_timeout_error(DefaultClient::new(config, Some("openai/m")), "LlmConfig");
 }

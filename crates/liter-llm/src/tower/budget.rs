@@ -2,7 +2,7 @@
 //!
 //! [`BudgetLayer`] wraps any [`Service<LlmRequest>`] and enforces spending
 //! limits (global and per-model) in USD.  Cost is calculated after each
-//! successful response using [`crate::cost::completion_cost`] and accumulated
+//! successful response using [`crate::cost::usage_cost`] and accumulated
 //! atomically in [`BudgetState`].
 //!
 //! Two enforcement modes are supported:
@@ -23,6 +23,32 @@
 //! per-API-key dimensions using sliding-window accumulators backed by
 //! [`DashMap`]s.  Supply any type implementing [`BudgetLedger`] to plug in a
 //! database-backed or remote ledger.
+//!
+//! [`BudgetLedgerLayer`] reserves a pre-call estimate through
+//! [`BudgetLedger::reserve`] and settles it with the observed cost, so a
+//! ledger that holds the estimate enforces its limit atomically across
+//! concurrent calls. The default `reserve`/`settle`/`release` methods delegate
+//! to `check`/`record`, keeping ledgers that only implement those compiling.
+//! A call that fails or is cancelled before it settles releases its hold; a
+//! stream that completes or is dropped without a usage chunk is released too,
+//! because no provider cost could be observed.
+//!
+//! # Calls with no known cost
+//!
+//! [`BudgetLedgerLayer::with_unknown_cost_policy`] makes a model with no price,
+//! or a response with no usage, explicit: [`UnknownCostPolicy`] can refuse it or
+//! charge a configured estimate. The default charges nothing.
+//!
+//! # Cache hits
+//!
+//! Both budget layers skip charging a response served from the cache by
+//! default: the cache stores the original `usage`, but no provider call billed
+//! it, so charging again would drain the budget on every hit. The layer reads
+//! the cache outcome scoped by [`crate::tower::cache::CacheStateLayer`],
+//! [`crate::tower::hooks::HooksLayer`], or itself when neither is present. Call
+//! [`BudgetLayer::with_charge_cache_hits`] or
+//! [`BudgetLedgerLayer::with_charge_cache_hits`] with `true` to restore the old
+//! accounting.
 //!
 //! # Example
 //!
@@ -45,26 +71,38 @@
 //! ```
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime};
+#[cfg(test)]
+use std::time::SystemTime;
 
-use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use tower::{Layer, Service};
 
+use super::cache::observe_cache_state;
 use super::cost::observe_stream_usage;
 use super::types::{LlmRequest, LlmRequestKind, LlmResponse};
 use crate::client::BoxFuture;
 use crate::cost;
+use crate::cost::PricingSource;
 use crate::error::{LiterLlmError, Result};
 use crate::types::Usage;
 
+/// Cross-layer admission and dispatch signals, re-exported for the budget,
+/// hedge, cache and provider layers.
+pub(crate) use dispatch::{
+    AttemptDispatch, BudgetAdmission, attempt_dispatch, begin_attempt_preflight, budget_denial,
+    current_attempt_accounted, current_attempt_dispatch, mark_attempt_accounted, mark_attempt_dispatched,
+    rejection_error, scope_attempt, scope_budget_admission,
+};
+
 /// The dimension along which a budget rejection was triggered.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BudgetDimension {
     /// Cumulative spend across all dimensions.
     Global,
@@ -80,6 +118,7 @@ pub enum BudgetDimension {
 
 /// Decision returned by [`BudgetLedger::check`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum BudgetVerdict {
     /// The request may proceed.
     Allow,
@@ -92,46 +131,31 @@ pub enum BudgetVerdict {
     },
 }
 
-/// Contextual metadata passed to [`BudgetLedger::record`] after a successful
-/// completion.
-pub struct CostRecordContext<'a> {
-    /// The model name (e.g. `"gpt-4"`).
-    pub model: &'a str,
-    /// The provider name (e.g. `"openai"`).
-    pub provider: &'a str,
-    /// Optional organisation / tenant identifier.
-    pub tenant_id: Option<&'a str>,
-    /// Optional end-user identifier.
-    pub user_id: Option<&'a str>,
-    /// Optional API-key identifier (not the raw secret — an opaque handle).
-    pub api_key_id: Option<&'a str>,
-    /// Actual cost of this call in US dollars.
-    pub cost_usd: f64,
-    /// Number of prompt (input) tokens consumed.
-    pub tokens_in: u64,
-    /// Number of completion (output) tokens consumed.
-    pub tokens_out: u64,
-    /// Wall-clock time at which the response was received.
-    pub timestamp: SystemTime,
+/// Which principal identifiers `gen_ai.budget.spend_usd` may carry as metric
+/// attributes.
+///
+/// The `user` field and caller-supplied API-key ids have unbounded
+/// cardinality: every distinct value would become a new metric series. Only
+/// include them when the deployment accepts that cardinality, and only for as
+/// many complete `(user, key)` pairs as [`InMemoryBudgetLedger`] admits within
+/// its `max_principal_entries` cap.
+#[cfg_attr(alef, alef(skip))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BudgetMetricsLabels {
+    /// Emit only `gen_ai.budget.tenant_id`, bounded by the operator's tenant
+    /// set. This is the default.
+    #[default]
+    TenantOnly,
+    /// Also emit `gen_ai.budget.user_id` / `gen_ai.budget.api_key_id`, but
+    /// only for complete `(user, key)` pairs the ledger admitted within its cap.
+    TrackedPrincipals,
 }
 
-/// Contextual metadata passed to [`BudgetLedger::check`] before a call is
-/// dispatched.  Identical to [`CostRecordContext`] except that `cost_usd`,
-/// `tokens_in`, and `tokens_out` are not yet known.
-pub struct CostCheckContext<'a> {
-    /// The model name (e.g. `"gpt-4"`).
-    pub model: &'a str,
-    /// The provider name (e.g. `"openai"`).
-    pub provider: &'a str,
-    /// Optional organisation / tenant identifier.
-    pub tenant_id: Option<&'a str>,
-    /// Optional end-user identifier.
-    pub user_id: Option<&'a str>,
-    /// Optional API-key identifier (not the raw secret — an opaque handle).
-    pub api_key_id: Option<&'a str>,
-    /// Wall-clock time at which the pre-flight check is performed.
-    pub timestamp: SystemTime,
-}
+pub use context::{CostCheckContext, CostRecordContext};
+
+pub use ledger::InMemoryBudgetLedger;
+pub use reservation::{Reservation, ReservationId};
+pub use unknown_cost::UnknownCostPolicy;
 
 /// A point-in-time snapshot of cumulative spend across all tracked dimensions.
 ///
@@ -140,6 +164,7 @@ pub struct CostCheckContext<'a> {
 /// carry the configured caps so that helpers such as [`should_hedge`] can make
 /// limit-aware decisions without requiring access to ledger internals.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct BudgetSnapshot {
     /// Total spend across all dimensions, in USD.
     pub global_spend_usd: f64,
@@ -166,6 +191,37 @@ pub struct BudgetSnapshot {
 /// Implement this trait to plug in a database-backed, Redis-backed, or remote
 /// ledger.  The built-in implementation is [`InMemoryBudgetLedger`].
 ///
+/// # Reservations
+///
+/// [`check`][BudgetLedger::check] reads spend before the call and
+/// [`record`][BudgetLedger::record] writes it after, so concurrent calls can
+/// all pass the check and collectively overshoot a limit by one request's
+/// cost each. [`reserve`][BudgetLedger::reserve] closes that window for
+/// ledgers that can hold an amount: it atomically checks the limit and sets
+/// the estimate aside, [`settle`][BudgetLedger::settle] replaces the hold with
+/// the observed cost, and [`release`][BudgetLedger::release] gives it back.
+///
+/// The three methods have default implementations over `check` and `record`,
+/// so a ledger written against the pre-reservation trait still compiles and
+/// behaves exactly as before: its `reserve` only checks, its `settle` records
+/// the cost, and `release` is a no-op. That default is as best-effort as
+/// `check`; override all three (returning [`Reservation::held`] from
+/// `reserve`) to enforce a limit atomically.
+///
+/// Implementations that override `reserve` must consume every reservation it
+/// returns in exactly one `settle` or `release`, including reservations for
+/// calls that error or are cancelled. [`BudgetLedgerLayer`] releases a
+/// reservation whose future is dropped by spawning the release onto the
+/// current Tokio runtime, so a fully remote ledger must make `release`
+/// idempotent: a release can race a settlement that already happened.
+///
+/// A dropped `reserve` future is the harder case: the remote ledger may have
+/// committed a hold before its acknowledgement reached the caller, and the
+/// caller has no [`Reservation`] to release. Implementations must therefore
+/// recover such an orphaned hold themselves — for example by deriving the hold
+/// from a caller-known operation id and reconciling it, or by giving the hold a
+/// bounded lease that expires. The caller cannot do it after cancellation.
+///
 /// # Object safety
 ///
 /// The trait is object-safe; you can store it as `Arc<dyn BudgetLedger>`.
@@ -187,77 +243,100 @@ pub trait BudgetLedger: Send + Sync + 'static {
     /// Return a point-in-time snapshot of all tracked spend dimensions.
     ///
     /// Callers use this for dashboards and for the cost-aware rate-limiter.
+    /// Held reservations are not spend and are not included.
     fn snapshot(&self) -> BudgetSnapshot;
-}
 
-/// Sliding-window accumulator for a single budget dimension.
-///
-/// Each dimension (global, model, tenant, user, API-key) maintains its own
-/// pair of `(spend_microcents, window_start)`.  When the window elapses the
-/// counters are atomically zeroed so that the limit applies fresh each period.
-///
-/// All values are stored in **microcents** (`USD × 1_000_000`) to avoid
-/// floating-point atomics while retaining sub-cent precision.
-#[derive(Debug)]
-struct WindowEntry {
-    /// Accumulated spend in microcents (USD × 1_000_000).
-    spend_mc: AtomicU64,
-    /// Epoch seconds at which the current window started.
-    window_start_secs: AtomicU64,
-    /// Window duration in seconds.
-    window_secs: u64,
-}
-
-impl WindowEntry {
-    fn new(window: Duration) -> Self {
-        let now_secs = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        Self {
-            spend_mc: AtomicU64::new(0),
-            window_start_secs: AtomicU64::new(now_secs),
-            window_secs: window.as_secs(),
-        }
-    }
-
-    /// Return current spend in USD, resetting if the window has elapsed.
+    /// Return the largest outstanding reservation held for `ctx`, in USD.
     ///
-    /// Uses a `compare_exchange` CAS so that under concurrent calls exactly one
-    /// thread wins the rollover.  The winner subtracts the snapshot of
-    /// `spend_mc` taken **before** the CAS (the old-window accumulation), so
-    /// that any concurrent `fetch_add` calls that land after the snapshot —
-    /// whether before or after the CAS — are preserved in the counter.
-    /// Threads that lose the CAS simply re-read the counter.
-    fn spend_usd(&self, now: SystemTime) -> f64 {
-        let now_secs = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
-        let start = self.window_start_secs.load(Ordering::Acquire);
-        if now_secs.saturating_sub(start) >= self.window_secs {
-            // ~keep Snapshot before CAS so racing increments after this point are preserved.
-            let old_mc = self.spend_mc.load(Ordering::Acquire);
-
-            // ~keep Only the CAS winner performs rollover; losers keep the winner's reset.
-            if self
-                .window_start_secs
-                .compare_exchange(start, now_secs, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                // ~keep Subtract only the old-window amount so new-window racing increments remain.
-                self.spend_mc.fetch_sub(old_mc, Ordering::AcqRel);
-            }
-        }
-        microcents_to_usd(self.spend_mc.load(Ordering::Acquire))
+    /// [`should_hedge`] uses this so a speculative copy is not admitted while
+    /// existing reservations already consume the headroom. The default is
+    /// `0.0` for ledgers that do not track holds; an atomic implementation
+    /// returns the largest per-dimension hold total that applies to `ctx`
+    /// (conservative when several dimensions hold different amounts).
+    fn reserved_usd(&self, _ctx: &CostCheckContext<'_>) -> f64 {
+        0.0
     }
 
-    /// Add `usd` to this entry, respecting the sliding window.
-    fn add(&self, usd: f64, now: SystemTime) {
-        let _ = self.spend_usd(now);
-        self.spend_mc.fetch_add(usd_to_microcents(usd), Ordering::AcqRel);
+    /// Set `estimate_usd` aside for one call before it is dispatched.
+    ///
+    /// `estimate_usd` is a pre-call estimate, not a proven upper bound: the
+    /// built-in estimator assumes 1,024 completion tokens for an uncapped chat,
+    /// and a longer reply can cost more. An atomic implementation checks every
+    /// configured limit against recorded spend **plus** outstanding holds plus
+    /// this estimate, and records the hold before returning, so concurrent
+    /// calls cannot all pass the way they can with [`BudgetLedger::check`]. It
+    /// bounds the sum of recorded spend and outstanding reservations, not the
+    /// final provider bill.
+    ///
+    /// The default implementation only runs [`BudgetLedger::check`]; it keeps
+    /// existing ledgers compatible but provides no atomicity.
+    fn reserve<'a>(
+        &'a self,
+        ctx: &'a CostCheckContext<'a>,
+        estimate_usd: f64,
+    ) -> Pin<Box<dyn Future<Output = Reservation> + Send + 'a>> {
+        Box::pin(async move {
+            match self.check(ctx).await {
+                BudgetVerdict::Allow => Reservation::default_hold(ctx, estimate_usd),
+                verdict @ BudgetVerdict::Reject { .. } => Reservation::rejected(verdict, estimate_usd),
+            }
+        })
+    }
+
+    /// Discharge `reservation`, charging `actual_usd` when known and the held
+    /// estimate when not.
+    ///
+    /// `usage` is the observed usage of a completed call. The default
+    /// implementation forwards its token counts to [`BudgetLedger::record`], so
+    /// a ledger that tracks tokens keeps seeing them.
+    ///
+    /// Called after a successful call. A stream that completes or is dropped
+    /// without a usage chunk calls [`BudgetLedger::release`] instead: nothing
+    /// was observed, so nothing is charged. The default implementation records
+    /// the amount through [`BudgetLedger::record`].
+    fn settle<'a>(
+        &'a self,
+        reservation: Reservation,
+        actual_usd: Option<f64>,
+        usage: Option<Usage>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let (id, estimate_usd, verdict, attribution) = reservation.into_parts();
+            if matches!(verdict, BudgetVerdict::Reject { .. }) {
+                return;
+            }
+            let Some(attribution) = attribution else {
+                if id.is_some() {
+                    tracing::warn!(
+                        "budget ledger: a reservation reached the default settle with no attribution; \
+                         a ledger that overrides reserve must also override settle and release"
+                    );
+                }
+                return;
+            };
+            // ~keep Nothing was estimated and nothing was observed: recording zero would only
+            // ~keep create empty spend entries, one per principal, for an unpriced call.
+            if actual_usd.is_none() && estimate_usd == 0.0 {
+                return;
+            }
+            let ctx = attribution.record_context(actual_usd.unwrap_or(estimate_usd), usage.as_ref());
+            self.record(&ctx).await;
+        })
+    }
+
+    /// Give `reservation`'s held amount back without recording spend.
+    ///
+    /// Called when a call fails before the provider bills it, when a response
+    /// is served from the cache, and when a stream ends without usage. The
+    /// default implementation holds nothing, so it is a no-op.
+    fn release<'a>(&'a self, _reservation: Reservation) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {})
     }
 }
 
 /// Per-dimension limits configuration used by [`InMemoryBudgetLedger`].
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct DimensionLimits {
     /// Global spending cap in USD.  `None` means unlimited.
     pub global: Option<f64>,
@@ -271,138 +350,62 @@ pub struct DimensionLimits {
     pub per_api_key: HashMap<String, f64>,
 }
 
-/// In-memory [`BudgetLedger`] backed by [`DashMap`]s with sliding-window reset.
+/// Complete `(user_id, api_key_id)` pairs admitted to metric labels.
 ///
-/// Use [`InMemoryBudgetLedger::new`] for full control or
-/// [`InMemoryBudgetLedger::from_config`] to build from an existing
-/// [`BudgetConfig`] (for backward compatibility).
+/// The cap applies to the pair, not to each identifier: a cap on each id separately would
+/// still allow `cap * cap` distinct attribute sets from their combinations.
+type LabelledPrincipals = Mutex<HashSet<(Option<String>, Option<String>)>>;
+
+/// Admit the complete `(user_id, api_key_id)` label pair, permanently and atomically.
 ///
-/// `limits` lives behind an [`ArcSwap`] rather than a plain field so that
-/// [`InMemoryBudgetLedger::update_limits`] can hot-swap the configured caps —
-/// e.g. on a config reload — without touching the per-tenant/per-user/
-/// per-API-key spend already accumulated in the `DashMap`s below. This keeps
-/// the read path (`check`/`snapshot`) lock-free: a swap is a single atomic
-/// pointer load, matching the concurrency style the sliding-window
-/// [`WindowEntry`] accumulators already use.
+/// The cap counts complete attribute sets, not each identifier: a cap per identifier would
+/// still allow `cap * cap` series from their combinations. Admission outlives the sliding
+/// window, because the series outlives the spend entry that admitted it, so reclamation
+/// never frees a label slot. Once the cap is reached, the pair stays unlabelled and shares
+/// the aggregate series.
+#[cfg(any(feature = "otel", test))]
+fn admit_principal_pair<'a>(
+    admitted: &LabelledPrincipals,
+    user_id: Option<&'a str>,
+    api_key_id: Option<&'a str>,
+    cap: usize,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if user_id.is_none() && api_key_id.is_none() {
+        return (None, None);
+    }
+    let pair = (user_id.map(str::to_owned), api_key_id.map(str::to_owned));
+    let mut admitted = admitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if admitted.contains(&pair) || admitted.len() < cap {
+        admitted.insert(pair);
+        (user_id, api_key_id)
+    } else {
+        (None, None)
+    }
+}
+
+/// Return the `user_id` / `api_key_id` values eligible to label a
+/// `gen_ai.budget.spend_usd` observation.
 ///
-/// # Bounded dimensions
-///
-/// `per_user` is keyed by the request's free-text `user` field and
-/// `per_api_key` by a caller-supplied API-key identifier — both are
-/// attacker-controlled, arbitrary-cardinality inputs, so they are capped at
-/// `max_principal_entries` entries (see [`Self::with_max_principal_entries`]
-/// to override). `per_model` and `per_tenant` are keyed by operator-controlled
-/// values (the deployment's configured model list / tenant roster) with
-/// naturally bounded cardinality, so they are deliberately left uncapped —
-/// capping them would add eviction-policy risk (see below) for a dimension
-/// that was never the actual memory-exhaustion vector.
-///
-/// # Why eviction never touches recorded spend
-///
-/// This is a *spend ledger*, not a cache: an entry's value is money already
-/// billed against a principal. Evicting a live (non-zero-spend) entry to make
-/// room for a newcomer would silently forgive that spend, which is a budget
-/// bypass — a caller could burn through their limit, get evicted by
-/// cardinality pressure from other callers, and come back with a fresh
-/// budget. So the cap (`entry_add_capped`) only ever reclaims entries
-/// whose recorded spend reads as exactly zero, and once no such entries
-/// remain it **declines to track new principals** rather than evict a live
-/// one — the call still succeeds and global/per-model spend is still
-/// recorded, but that one principal's per-user/per-API-key budget is
-/// unenforced until capacity frees up. This is a known, deliberate trade-off:
-/// bounded memory always wins, at the cost of enforcement granularity (never
-/// of already-recorded spend) under sustained cardinality pressure.
-#[derive(Debug)]
-pub struct InMemoryBudgetLedger {
-    limits: ArcSwap<DimensionLimits>,
-    window: Duration,
-    global: Arc<WindowEntry>,
-    per_model: Arc<DashMap<String, WindowEntry>>,
-    per_tenant: Arc<DashMap<String, WindowEntry>>,
-    per_user: Arc<DashMap<String, WindowEntry>>,
-    per_api_key: Arc<DashMap<String, WindowEntry>>,
+/// `BudgetMetricsLabels::TenantOnly` (the default) never returns a principal label.
+/// `TrackedPrincipals` admits each complete `(user, key)` pair once, bounded by
+/// `max_principal_entries`; a pair the cap declined shares the unlabelled series instead of
+/// minting a new one. Admission is permanent, so reclaiming a zero-spend entry never lets a
+/// new pair mint a label in its place.
+#[cfg(any(feature = "otel", test))]
+fn tracked_principal_labels<'a>(
+    labels: BudgetMetricsLabels,
+    user_id: Option<&'a str>,
+    api_key_id: Option<&'a str>,
+    admitted: &LabelledPrincipals,
     max_principal_entries: usize,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if labels == BudgetMetricsLabels::TenantOnly {
+        return (None, None);
+    }
+    admit_principal_pair(admitted, user_id, api_key_id, max_principal_entries)
 }
 
-/// Advise the hedge layer wiring whether to issue a speculative duplicate
-/// request for the given pre-flight context.
-///
-/// Returns `false` (suppress hedging) when issuing a second speculative copy
-/// of the request would push any budget dimension over its limit.  The hedge
-/// wiring callsite should consult this before enabling the hedge policy.
-///
-/// # Parameters
-///
-/// * `ledger` — the live budget ledger to consult.
-/// * `ctx` — pre-flight context identifying the user / key / model.
-/// * `estimated_cost_usd` — expected cost of **one** copy of the request.  A
-///   hedged call doubles this cost, so the check uses `2 × estimated_cost`.
-/// * `safety_margin_pct` — fraction of each limit to reserve before blocking
-///   hedging (e.g. `0.10` stops hedging when spend would exceed 90 % of the
-///   limit).  Must be in `[0.0, 1.0)`.
-///
-/// # Logic
-///
-/// For each budget dimension that is both tracked in the ledger snapshot and
-/// has a configured limit on `ledger`, hedging is suppressed when:
-///
-/// ```text
-/// current_spend + 2 × estimated_cost  >=  limit × (1 − safety_margin_pct)
-/// ```
-///
-/// Returns `true` only if **all** applicable dimensions have sufficient
-/// headroom for two copies of the call.
-#[must_use]
-pub fn should_hedge<L: BudgetLedger>(
-    ledger: &L,
-    ctx: &CostCheckContext<'_>,
-    estimated_cost_usd: f64,
-    safety_margin_pct: f64,
-) -> bool {
-    let snap = ledger.snapshot();
-    let hedge_cost = 2.0 * estimated_cost_usd;
-    let margin = safety_margin_pct.clamp(0.0, 0.999);
-
-    let has_headroom = |spend: f64, limit: f64| -> bool {
-        let effective_limit = limit * (1.0 - margin);
-        spend + hedge_cost < effective_limit
-    };
-
-    if let Some(global_limit) = snap.limit_global
-        && !has_headroom(snap.global_spend_usd, global_limit)
-    {
-        return false;
-    }
-
-    if let Some(user) = ctx.user_id
-        && let Some(&user_limit) = snap.limits_per_user.get(user)
-    {
-        let user_spend = snap.per_user.get(user).copied().unwrap_or(0.0);
-        if !has_headroom(user_spend, user_limit) {
-            return false;
-        }
-    }
-
-    if let Some(key) = ctx.api_key_id
-        && let Some(&key_limit) = snap.limits_per_api_key.get(key)
-    {
-        let key_spend = snap.per_api_key.get(key).copied().unwrap_or(0.0);
-        if !has_headroom(key_spend, key_limit) {
-            return false;
-        }
-    }
-
-    if let Some(tenant) = ctx.tenant_id
-        && let Some(&tenant_limit) = snap.limits_per_tenant.get(tenant)
-    {
-        let tenant_spend = snap.per_tenant.get(tenant).copied().unwrap_or(0.0);
-        if !has_headroom(tenant_spend, tenant_limit) {
-            return false;
-        }
-    }
-
-    true
-}
+pub use should_hedge::should_hedge;
 
 /// Derive the OpenTelemetry GenAI `gen_ai.system` provider prefix from a
 /// model identifier (e.g. `"openai"` from `"openai/gpt-4o"`), matching the
@@ -454,17 +457,35 @@ pub(crate) fn user_id_of(req: &LlmRequest) -> Option<&str> {
 ///
 /// # Streaming
 ///
-/// Like [`BudgetLayer`], the pre-flight check applies uniformly to every
-/// request kind. Post-response recording uses
+/// Like [`BudgetLayer`], the pre-flight reservation applies uniformly to every
+/// request kind. Settlement uses
 /// [`observe_stream_usage`][crate::tower::cost::observe_stream_usage] so
-/// `ChatStream` responses are recorded once the stream completes instead of
-/// being silently skipped — recording happens on a spawned task since
-/// [`BudgetLedger::record`] is async but the stream's completion callback is
-/// synchronous.
+/// `ChatStream` responses settle once the stream completes instead of being
+/// silently skipped — settlement happens on a spawned task since
+/// [`BudgetLedger::settle`] is async but the stream's completion callback is
+/// synchronous. A stream that ends without usage releases its reservation, and
+/// dropping the call before it settles releases the reservation through a
+/// `Drop` guard. The guard captures the Tokio runtime handle when it is
+/// created, so a call dropped on a thread outside Tokio still schedules the
+/// release; the runtime must stay alive until that spawned release runs (drop
+/// or cancel calls before shutting the runtime down).
+///
+/// # Admission limits
+///
+/// The reserved amount is a heuristic pre-call estimate, not a proven upper
+/// bound: non-chat requests reserve nothing and an uncapped chat reply can cost
+/// more. A hard rejection normally returns without invoking the inner service;
+/// with [`BudgetLedgerLayer::with_deferred_cache_admission`] enabled, a free
+/// cache hit may still answer and only a dispatch that would reach the provider
+/// is refused.
 #[cfg_attr(alef, alef(skip))]
 pub struct BudgetLedgerLayer<L: BudgetLedger> {
     ledger: Arc<L>,
     enforcement: Enforcement,
+    pricing: Option<Arc<dyn PricingSource>>,
+    charge_cache_hits: bool,
+    defer_cache_admission: bool,
+    unknown_cost: UnknownCostPolicy,
 }
 
 impl<L: BudgetLedger> BudgetLedgerLayer<L> {
@@ -475,7 +496,61 @@ impl<L: BudgetLedger> BudgetLedgerLayer<L> {
     #[cfg_attr(alef, alef(skip))]
     #[must_use]
     pub fn new(ledger: Arc<L>, enforcement: Enforcement) -> Self {
-        Self { ledger, enforcement }
+        Self {
+            ledger,
+            enforcement,
+            pricing: None,
+            charge_cache_hits: false,
+            defer_cache_admission: false,
+            unknown_cost: UnknownCostPolicy::Allow,
+        }
+    }
+
+    /// Create a layer backed by `ledger` that prices through `pricing`, falling
+    /// back to the embedded catalog when it returns `None`.
+    // ~keep See the `alef(skip)` note on `new`.
+    #[cfg_attr(alef, alef(skip))]
+    #[must_use]
+    pub fn with_pricing_source(ledger: Arc<L>, enforcement: Enforcement, pricing: Arc<dyn PricingSource>) -> Self {
+        Self {
+            ledger,
+            enforcement,
+            pricing: Some(pricing),
+            charge_cache_hits: false,
+            defer_cache_admission: false,
+            unknown_cost: UnknownCostPolicy::Allow,
+        }
+    }
+
+    /// Let a hard rejection defer to an inner cache before refusing the
+    /// dispatch. Defaults to `false`.
+    ///
+    /// With `false` a rejected call returns [`LiterLlmError::BudgetExceeded`]
+    /// without invoking the inner service, which is safe for any service. With
+    /// `true` the inner stack runs so a free cache hit can answer; a call that
+    /// would reach the provider must honour the denial marker — the crate's
+    /// [`crate::tower::cache::CacheLayer`] and
+    /// [`crate::tower::service::LlmService`] do, and `CacheService` performs
+    /// its lookup before checking it. A custom provider service that ignores
+    /// the marker would dispatch anyway, so enable this only when the inner
+    /// stack is cache-first or understands deferred admission.
+    // ~keep See the `alef(skip)` note on `new`.
+    #[cfg_attr(alef, alef(skip))]
+    #[must_use]
+    pub fn with_deferred_cache_admission(mut self, defer: bool) -> Self {
+        self.defer_cache_admission = defer;
+        self
+    }
+
+    /// Charge a cache hit's stored usage to the ledger. Defaults to `false`:
+    /// a hit costs no provider call, so it records no spend. Set to `true` to
+    /// restore the pre-cache-aware accounting.
+    // ~keep See the `alef(skip)` note on `new`.
+    #[cfg_attr(alef, alef(skip))]
+    #[must_use]
+    pub fn with_charge_cache_hits(mut self, charge: bool) -> Self {
+        self.charge_cache_hits = charge;
+        self
     }
 }
 
@@ -487,6 +562,10 @@ impl<L: BudgetLedger, S> Layer<S> for BudgetLedgerLayer<L> {
             inner,
             ledger: Arc::clone(&self.ledger),
             enforcement: self.enforcement,
+            pricing: self.pricing.clone(),
+            charge_cache_hits: self.charge_cache_hits,
+            defer_cache_admission: self.defer_cache_admission,
+            unknown_cost: self.unknown_cost,
         }
     }
 }
@@ -497,6 +576,10 @@ pub struct BudgetLedgerService<L: BudgetLedger, S> {
     inner: S,
     ledger: Arc<L>,
     enforcement: Enforcement,
+    pricing: Option<Arc<dyn PricingSource>>,
+    charge_cache_hits: bool,
+    defer_cache_admission: bool,
+    unknown_cost: UnknownCostPolicy,
 }
 
 impl<L: BudgetLedger, S: Clone> Clone for BudgetLedgerService<L, S> {
@@ -505,6 +588,10 @@ impl<L: BudgetLedger, S: Clone> Clone for BudgetLedgerService<L, S> {
             inner: self.inner.clone(),
             ledger: Arc::clone(&self.ledger),
             enforcement: self.enforcement,
+            pricing: self.pricing.clone(),
+            charge_cache_hits: self.charge_cache_hits,
+            defer_cache_admission: self.defer_cache_admission,
+            unknown_cost: self.unknown_cost,
         }
     }
 }
@@ -620,6 +707,8 @@ fn microcents_to_usd(mc: u64) -> f64 {
 pub struct BudgetLayer {
     config: BudgetConfig,
     state: Arc<BudgetState>,
+    pricing: Option<Arc<dyn PricingSource>>,
+    charge_cache_hits: bool,
 }
 
 #[cfg_attr(alef, alef(skip))]
@@ -630,7 +719,33 @@ impl BudgetLayer {
     /// (e.g. dashboard queries, manual resets).
     #[must_use]
     pub fn new(config: BudgetConfig, state: Arc<BudgetState>) -> Self {
-        Self { config, state }
+        Self {
+            config,
+            state,
+            pricing: None,
+            charge_cache_hits: false,
+        }
+    }
+
+    /// Create a budget layer that prices spend through `pricing`, falling back
+    /// to the embedded catalog when it returns `None`.
+    #[must_use]
+    pub fn with_pricing_source(config: BudgetConfig, state: Arc<BudgetState>, pricing: Arc<dyn PricingSource>) -> Self {
+        Self {
+            config,
+            state,
+            pricing: Some(pricing),
+            charge_cache_hits: false,
+        }
+    }
+
+    /// Charge a cache hit's stored usage to the budget. Defaults to `false`:
+    /// a hit costs no provider call, so it records no spend. Set to `true` to
+    /// restore the pre-cache-aware accounting.
+    #[must_use]
+    pub fn with_charge_cache_hits(mut self, charge: bool) -> Self {
+        self.charge_cache_hits = charge;
+        self
     }
 }
 
@@ -642,6 +757,8 @@ impl<S> Layer<S> for BudgetLayer {
             inner,
             config: self.config.clone(),
             state: Arc::clone(&self.state),
+            pricing: self.pricing.clone(),
+            charge_cache_hits: self.charge_cache_hits,
         }
     }
 }
@@ -652,6 +769,8 @@ pub struct BudgetService<S> {
     inner: S,
     config: BudgetConfig,
     state: Arc<BudgetState>,
+    pricing: Option<Arc<dyn PricingSource>>,
+    charge_cache_hits: bool,
 }
 
 impl<S: Clone> Clone for BudgetService<S> {
@@ -660,6 +779,8 @@ impl<S: Clone> Clone for BudgetService<S> {
             inner: self.inner.clone(),
             config: self.config.clone(),
             state: Arc::clone(&self.state),
+            pricing: self.pricing.clone(),
+            charge_cache_hits: self.charge_cache_hits,
         }
     }
 }
@@ -681,6 +802,8 @@ where
         let model = req.model().unwrap_or("unknown").to_owned();
         let config = self.config.clone();
         let state = Arc::clone(&self.state);
+        let pricing = self.pricing.clone();
+        let charge_cache_hits = self.charge_cache_hits;
 
         if config.enforcement == Enforcement::Hard
             && let Some(err) = check_budget(&config, &state, &model)
@@ -691,7 +814,11 @@ where
         let fut = self.inner.call(req);
 
         Box::pin(async move {
-            let resp = fut.await?;
+            let (resp, served_from_cache) = observe_cache_state(fut).await;
+            let resp = resp?;
+            // ~keep A hit carries the usage stored with the cache entry, which no provider
+            // ~keep call billed; recording it again would drain budget and tpm per hit.
+            let cache_hit = served_from_cache && !charge_cache_hits;
 
             match resp {
                 // ~keep LlmResponse::usage() always returns None for ChatStream (usage isn't known until the
@@ -700,18 +827,22 @@ where
                     let model_for_completion = model.clone();
                     let state_for_completion = Arc::clone(&state);
                     let config_for_completion = config.clone();
+                    let pricing_for_completion = pricing.clone();
                     let wrapped = observe_stream_usage(stream, move |usage| {
                         record_usage(
                             &config_for_completion,
                             &state_for_completion,
                             &model_for_completion,
                             usage.as_ref(),
+                            pricing_for_completion.as_deref(),
                         );
                     });
                     Ok(LlmResponse::ChatStream(wrapped))
                 }
                 other => {
-                    record_usage(&config, &state, &model, other.usage());
+                    if !cache_hit {
+                        record_usage(&config, &state, &model, other.usage(), pricing.as_deref());
+                    }
                     Ok(other)
                 }
             }
@@ -726,9 +857,15 @@ where
 /// Shared by the non-streaming response path (usage known immediately) and
 /// the `ChatStream` completion callback (usage only known once the stream is
 /// fully consumed).
-fn record_usage(config: &BudgetConfig, state: &BudgetState, model: &str, usage: Option<&Usage>) {
+fn record_usage(
+    config: &BudgetConfig,
+    state: &BudgetState,
+    model: &str,
+    usage: Option<&Usage>,
+    pricing: Option<&dyn PricingSource>,
+) {
     let Some(usage) = usage else { return };
-    let Some(usd) = cost::completion_cost(model, usage.prompt_tokens, usage.completion_tokens) else {
+    let Some(usd) = cost::usage_cost_with_source(pricing, model, usage) else {
         return;
     };
 
@@ -804,10 +941,24 @@ fn emit_soft_warnings(config: &BudgetConfig, state: &BudgetState, model: &str) {
     }
 }
 
+mod context;
+#[cfg(any(test, feature = "test-support"))]
+pub mod contract;
+mod dispatch;
 mod ledger;
 mod ledger_service;
+mod reservation;
+mod should_hedge;
+mod unknown_cost;
+mod window;
 
+#[cfg(test)]
+mod admission_tests;
 #[cfg(test)]
 mod ledger_tests;
 #[cfg(test)]
+mod reservation_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unknown_cost_tests;

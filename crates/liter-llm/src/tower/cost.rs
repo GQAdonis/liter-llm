@@ -7,6 +7,19 @@
 //! The layer is a no-op (zero overhead) for models not present in the pricing
 //! registry — the span attribute is simply not recorded.
 //!
+//! # Cache hits
+//!
+//! A response served from the cache is not priced: the cached `usage` came from
+//! a provider call that was already recorded, and no new spend was incurred.
+//! The cache outcome is scoped by [`crate::tower::cache::CacheStateLayer`],
+//! [`crate::tower::hooks::HooksLayer`], or this layer when neither is present.
+//!
+//! # Metrics
+//!
+//! With the `otel` feature this layer also emits `gen_ai.client.cost.usd` to the
+//! process-global meter by default. [`CostTrackingLayer::with_meter`] routes that
+//! observation to a layer-scoped meter instead.
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -21,15 +34,20 @@
 //! ```
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_core::Stream;
 use tower::Layer;
 use tower::Service;
 
+use super::cache::observe_cache_state;
+use super::metrics::MetricsInstruments;
 use super::types::{LlmRequest, LlmResponse};
 use crate::client::{BoxFuture, BoxStream};
 use crate::cost;
+use crate::cost::PricingSource;
 use crate::error::{LiterLlmError, Result};
 use crate::types::{ChatCompletionChunk, Usage};
 
@@ -64,7 +82,8 @@ use crate::types::{ChatCompletionChunk, Usage};
 /// panic when no reactor is running (an aborted task, a drop during runtime
 /// shutdown), and a panic raised while unwinding aborts the process. Without a
 /// current runtime, `on_complete` runs immediately with the usage seen so far. ~keep
-pub(crate) fn observe_stream_usage<F>(
+#[cfg_attr(alef, alef(skip))]
+pub fn observe_stream_usage<F>(
     stream: BoxStream<'static, Result<ChatCompletionChunk>>,
     on_complete: F,
 ) -> BoxStream<'static, Result<ChatCompletionChunk>>
@@ -119,6 +138,15 @@ impl Stream for UsageObservingStream {
 /// bound exists so the drain task cannot spin forever. ~keep
 const DROP_DRAIN_CHUNK_LIMIT: usize = 100_000;
 
+/// Upper bound on how long an abandoned stream is drained.
+///
+/// A provider that never sends another chunk would otherwise park the drain
+/// task forever and keep the budget reservation it settles on drop. Expiry
+/// drops the drain, whose [`DrainSettlement`] then settles with the usage seen
+/// so far or releases. Generous enough for a normal provider to finish its
+/// final usage chunk. ~keep
+const DROP_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl Drop for UsageObservingStream {
     fn drop(&mut self) {
         let Some(on_complete) = self.on_complete.take() else {
@@ -140,7 +168,24 @@ impl Drop for UsageObservingStream {
             return;
         };
         let inner = std::mem::replace(&mut self.inner, Box::pin(futures_util::stream::empty()));
-        handle.spawn(drain_abandoned_stream(inner, self.last_usage.take(), on_complete));
+        let last_usage = self.last_usage.take();
+        handle.spawn(drain_with_timeout(inner, last_usage, on_complete, DROP_DRAIN_TIMEOUT));
+    }
+}
+
+/// Drain `inner` for at most `timeout`, then drop the drain.
+///
+/// Expiry drops [`drain_abandoned_stream`], whose [`DrainSettlement`] settles
+/// with the usage seen so far or releases the reservation.
+async fn drain_with_timeout(
+    inner: BoxStream<'static, Result<ChatCompletionChunk>>,
+    last_usage: Option<Usage>,
+    on_complete: Box<dyn FnOnce(Option<Usage>) + Send>,
+    timeout: Duration,
+) {
+    let drain = drain_abandoned_stream(inner, last_usage, on_complete);
+    if tokio::time::timeout(timeout, drain).await.is_err() {
+        tracing::warn!("abandoned stream drain timed out; settling with the usage seen so far");
     }
 }
 
@@ -188,18 +233,84 @@ async fn drain_abandoned_stream(
 
 /// Tower [`Layer`] that records estimated USD cost on the current tracing span.
 ///
-/// After each successful response the layer calls [`cost::completion_cost`] and
+/// After each successful response the layer calls [`cost::usage_cost`] and
 /// records the result as `gen_ai.usage.cost` using
 /// [`tracing::Span::record`].  If the model is not in the pricing registry the
 /// attribute is simply omitted.
 #[cfg_attr(alef, alef(skip))]
 pub struct CostTrackingLayer;
 
+impl CostTrackingLayer {
+    /// Build a cost-tracking layer whose costs resolve through `pricing`, with
+    /// the embedded catalog as fallback. See [`PricingSource`].
+    #[must_use]
+    pub fn with_pricing_source(pricing: Arc<dyn PricingSource>) -> SourcedCostTrackingLayer {
+        SourcedCostTrackingLayer {
+            pricing: Some(pricing),
+            instruments: None,
+        }
+    }
+
+    /// Build a cost-tracking layer that records `gen_ai.client.cost.usd` into
+    /// `meter` instead of the process-global meter installed by
+    /// [`crate::tower::metrics::init_meter`].
+    #[must_use]
+    #[cfg(feature = "otel")]
+    #[cfg_attr(alef, alef(skip))]
+    pub fn with_meter(meter: opentelemetry::metrics::Meter) -> SourcedCostTrackingLayer {
+        SourcedCostTrackingLayer {
+            pricing: None,
+            instruments: Some(MetricsInstruments::new(&meter)),
+        }
+    }
+}
+
 impl<S> Layer<S> for CostTrackingLayer {
     type Service = CostTrackingService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        CostTrackingService { inner }
+        CostTrackingService {
+            inner,
+            pricing: None,
+            instruments: None,
+        }
+    }
+}
+
+/// Cost-tracking layer configured with an optional [`PricingSource`] and/or a
+/// scoped metrics meter.
+///
+/// Build with [`CostTrackingLayer::with_pricing_source`] and/or
+/// [`CostTrackingLayer::with_meter`]; [`CostTrackingLayer`] itself stays
+/// catalog-only and uses the global meter.
+#[cfg_attr(alef, alef(skip))]
+pub struct SourcedCostTrackingLayer {
+    pricing: Option<Arc<dyn PricingSource>>,
+    instruments: Option<MetricsInstruments>,
+}
+
+impl SourcedCostTrackingLayer {
+    /// Also record `gen_ai.client.cost.usd` into `meter` instead of the
+    /// process-global meter.
+    #[must_use]
+    #[cfg(feature = "otel")]
+    #[cfg_attr(alef, alef(skip))]
+    pub fn with_meter(mut self, meter: opentelemetry::metrics::Meter) -> Self {
+        self.instruments = Some(MetricsInstruments::new(&meter));
+        self
+    }
+}
+
+#[cfg_attr(alef, alef(skip))]
+impl<S> Layer<S> for SourcedCostTrackingLayer {
+    type Service = CostTrackingService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        CostTrackingService {
+            inner,
+            pricing: self.pricing.clone(),
+            instruments: self.instruments.clone(),
+        }
     }
 }
 
@@ -207,6 +318,8 @@ impl<S> Layer<S> for CostTrackingLayer {
 #[cfg_attr(alef, alef(skip))]
 pub struct CostTrackingService<S> {
     inner: S,
+    pricing: Option<Arc<dyn PricingSource>>,
+    instruments: Option<MetricsInstruments>,
 }
 
 impl<S> Clone for CostTrackingService<S>
@@ -216,6 +329,8 @@ where
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            pricing: self.pricing.clone(),
+            instruments: self.instruments.clone(),
         }
     }
 }
@@ -236,10 +351,13 @@ where
     fn call(&mut self, req: LlmRequest) -> Self::Future {
         let model = req.model().map(ToOwned::to_owned);
         let operation = req.operation_name();
+        let pricing = self.pricing.clone();
+        let instruments = self.instruments.clone();
         let fut = self.inner.call(req);
 
         Box::pin(async move {
-            let resp = fut.await?;
+            let (resp, cache_hit) = observe_cache_state(fut).await;
+            let resp = resp?;
             // ~keep Capture the span while still inside the caller's instrumented scope (e.g. TracingLayer's
             // ~keep `gen_ai` span); the ChatStream branch below records onto this handle after that scope exits.
             let span = tracing::Span::current();
@@ -247,13 +365,30 @@ where
             match resp {
                 LlmResponse::ChatStream(stream) => {
                     let model_for_completion = model.clone();
+                    let instruments_for_completion = instruments.clone();
                     let wrapped = observe_stream_usage(stream, move |usage| {
-                        record_cost_for_usage(model_for_completion.as_deref(), usage.as_ref(), operation, &span);
+                        record_cost_for_usage(
+                            pricing.as_deref(),
+                            model_for_completion.as_deref(),
+                            usage.as_ref(),
+                            operation,
+                            &span,
+                            instruments_for_completion.as_ref(),
+                        );
                     });
                     Ok(LlmResponse::ChatStream(wrapped))
                 }
                 other => {
-                    record_cost(&model, &other, operation, &span);
+                    if !cache_hit {
+                        record_cost(
+                            pricing.as_deref(),
+                            &model,
+                            &other,
+                            operation,
+                            &span,
+                            instruments.as_ref(),
+                        );
+                    }
                     Ok(other)
                 }
             }
@@ -263,34 +398,42 @@ where
 
 /// Extract usage from the response and record an estimated cost on `span` as
 /// `gen_ai.usage.cost`.
-fn record_cost(model: &Option<String>, resp: &LlmResponse, operation: &str, span: &tracing::Span) {
-    record_cost_for_usage(model.as_deref(), resp.usage(), operation, span);
+fn record_cost(
+    pricing: Option<&dyn PricingSource>,
+    model: &Option<String>,
+    resp: &LlmResponse,
+    operation: &str,
+    span: &tracing::Span,
+    instruments: Option<&MetricsInstruments>,
+) {
+    record_cost_for_usage(pricing, model.as_deref(), resp.usage(), operation, span, instruments);
 }
 
 /// Compute and record an estimated cost from an already-extracted `(model,
 /// usage)` pair. Shared by the non-streaming path (`record_cost`, usage
 /// available immediately) and the `ChatStream` completion callback (usage
 /// only known once the stream has been fully consumed).
-// ~keep `operation` is only read by the otel metrics call below, so it is genuinely unused
-// ~keep when that feature is off; the allow is scoped to that case rather than renaming the
-// ~keep parameter, which would obscure its meaning in the enabled build.
-#[cfg_attr(not(feature = "otel"), allow(unused_variables))]
-fn record_cost_for_usage(model: Option<&str>, usage: Option<&Usage>, operation: &str, span: &tracing::Span) {
+fn record_cost_for_usage(
+    pricing: Option<&dyn PricingSource>,
+    model: Option<&str>,
+    usage: Option<&Usage>,
+    operation: &str,
+    span: &tracing::Span,
+    instruments: Option<&MetricsInstruments>,
+) {
     let Some(model_name) = model else { return };
     let Some(usage) = usage else { return };
 
-    let cached = usage.prompt_tokens_details.as_ref().map_or(0, |d| d.cached_tokens);
-    if let Some(usd) =
-        cost::completion_cost_with_cache(model_name, usage.prompt_tokens, cached, usage.completion_tokens)
-    {
+    if let Some(usd) = cost::usage_cost_with_source(pricing, model_name, usage) {
         span.record("gen_ai.usage.cost", usd);
 
-        #[cfg(feature = "otel")]
-        {
-            // ~keep `model` here may carry a "provider/model" prefix (e.g. "openai/gpt-4"),
-            // ~keep matching the convention MetricsService uses for the `gen_ai.system` label.
-            let system = model_name.split_once('/').map_or("", |(prefix, _)| prefix);
-            crate::tower::metrics::record_cost_usd(system, model_name, operation, usd);
+        // ~keep `model` here may carry a "provider/model" prefix (e.g. "openai/gpt-4"),
+        // ~keep matching the convention MetricsService uses for the `gen_ai.system` label.
+        // ~keep Both branches are no-ops when the `otel` feature is off.
+        let system = model_name.split_once('/').map_or("", |(prefix, _)| prefix);
+        match instruments {
+            Some(instruments) => instruments.record_cost_usd(system, model_name, operation, usd),
+            None => crate::tower::metrics::record_cost_usd(system, model_name, operation, usd),
         }
     }
 }
@@ -319,11 +462,17 @@ mod tests {
     };
 
     use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
 
     use futures_core::Stream;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
 
-    use super::CostTrackingLayer;
+    use crate::tower::tests_common::{CACHE_PRICED_MODEL, CACHE_PRICED_USAGE_COST, cache_priced_usage};
+
+    use super::{CostTrackingLayer, record_cost_for_usage};
 
     struct EmptyStream;
 
@@ -358,6 +507,9 @@ mod tests {
                         function_call: None,
                         reasoning_content: None,
                         thinking_blocks: None,
+                        thought_signatures: None,
+                        server_tool_blocks: None,
+                        citations: None,
                     },
                     finish_reason: Some(FinishReason::Stop),
                     logprobs: None,
@@ -484,6 +636,7 @@ mod tests {
             messages: vec![Message::System(SystemMessage {
                 content: "test".into(),
                 name: None,
+                cache_control: None,
             })],
             ..Default::default()
         }
@@ -682,6 +835,35 @@ mod tests {
         assert_eq!(recorded, vec![None], "on_complete must fire exactly once, with None");
     }
 
+    /// An abandoned stream whose provider never sends another chunk must not
+    /// hold its reservation forever: the bounded drain drops and settles.
+    #[tokio::test]
+    async fn abandoned_stream_drain_times_out_and_settles() {
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_for_cb = std::sync::Arc::clone(&observed);
+        let inner: BoxStream<'static, Result<ChatCompletionChunk>> = Box::pin(futures_util::stream::pending());
+
+        super::drain_with_timeout(
+            inner,
+            None,
+            Box::new(move |usage| {
+                observed_for_cb
+                    .lock()
+                    .expect("test mutex must not be poisoned")
+                    .push(usage);
+            }),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+
+        let recorded = observed.lock().expect("test mutex must not be poisoned").clone();
+        assert_eq!(
+            recorded,
+            vec![None],
+            "a timed-out drain must settle once with the usage seen so far"
+        );
+    }
+
     /// A live provider stream whose chunks arrive only when the test sends them.
     struct ChannelStream(tokio::sync::mpsc::UnboundedReceiver<Result<ChatCompletionChunk>>);
 
@@ -793,5 +975,213 @@ mod tests {
 
         let recorded = observed.lock().expect("test mutex must not be poisoned").clone();
         assert_eq!(recorded, vec![None], "on_complete must run once, synchronously");
+    }
+
+    /// Captures the value of the `gen_ai.usage.cost` span field.
+    #[derive(Clone, Default)]
+    struct CostFieldCapture(Arc<Mutex<Option<f64>>>);
+
+    impl Visit for CostFieldCapture {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "gen_ai.usage.cost"
+                && let Ok(parsed) = format!("{value:?}").parse::<f64>()
+            {
+                *self.0.lock().expect("test mutex must not be poisoned") = Some(parsed);
+            }
+        }
+    }
+
+    /// Minimal subscriber that records span field values without pulling in
+    /// `tracing-subscriber`.
+    ///
+    /// It tracks entered spans because `Subscriber::current_span` defaults to "unknown": the
+    /// cost layer captures `tracing::Span::current()`, so a subscriber that skipped this would
+    /// silently record nothing and let every assertion here pass for the wrong reason.
+    struct CostFieldSubscriber {
+        capture: CostFieldCapture,
+        spans: std::sync::Mutex<std::collections::HashMap<u64, &'static Metadata<'static>>>,
+        entered: std::sync::Mutex<Vec<(Id, &'static Metadata<'static>)>>,
+        next_id: std::sync::atomic::AtomicU64,
+    }
+
+    impl CostFieldSubscriber {
+        fn new(capture: CostFieldCapture) -> Self {
+            Self {
+                capture,
+                spans: std::sync::Mutex::new(std::collections::HashMap::new()),
+                entered: std::sync::Mutex::new(Vec::new()),
+                next_id: std::sync::atomic::AtomicU64::new(1),
+            }
+        }
+    }
+
+    impl Subscriber for CostFieldSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.spans
+                .lock()
+                .expect("test mutex must not be poisoned")
+                .insert(id, attrs.metadata());
+            Id::from_u64(id)
+        }
+
+        fn record(&self, _span: &Id, values: &Record<'_>) {
+            values.record(&mut self.capture.clone());
+        }
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+        fn event(&self, _event: &Event<'_>) {}
+
+        fn enter(&self, span: &Id) {
+            let metadata = self
+                .spans
+                .lock()
+                .expect("test mutex must not be poisoned")
+                .get(&span.into_u64())
+                .copied();
+            if let Some(metadata) = metadata {
+                self.entered
+                    .lock()
+                    .expect("test mutex must not be poisoned")
+                    .push((span.clone(), metadata));
+            }
+        }
+
+        fn exit(&self, span: &Id) {
+            let mut entered = self.entered.lock().expect("test mutex must not be poisoned");
+            if entered.last().is_some_and(|(id, _)| id == span) {
+                entered.pop();
+            }
+        }
+
+        fn current_span(&self) -> tracing_core::span::Current {
+            let entered = self.entered.lock().expect("test mutex must not be poisoned");
+            match entered.last() {
+                Some((id, metadata)) => tracing_core::span::Current::new(id.clone(), metadata),
+                None => tracing_core::span::Current::none(),
+            }
+        }
+    }
+
+    /// The cost layer prices a usage with cache reads and writes through the
+    /// same path as every other layer, so it records the cache-write surcharge.
+    #[test]
+    fn cost_tracking_prices_cache_creation_tokens() {
+        let capture = CostFieldCapture::default();
+        let subscriber = CostFieldSubscriber::new(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("gen_ai", "gen_ai.usage.cost" = tracing::field::Empty);
+            record_cost_for_usage(
+                None,
+                Some(CACHE_PRICED_MODEL),
+                Some(&cache_priced_usage()),
+                "chat",
+                &span,
+                None,
+            );
+        });
+
+        let recorded = capture
+            .0
+            .lock()
+            .expect("test mutex must not be poisoned")
+            .expect("a priced model must record a cost");
+        assert!(
+            (recorded - CACHE_PRICED_USAGE_COST).abs() < 1e-12,
+            "expected {}, got {recorded}",
+            CACHE_PRICED_USAGE_COST
+        );
+    }
+
+    /// A caller-supplied source replaces catalog rates for the same model: the
+    /// mock usage (10 prompt + 5 completion tokens) costs $0.02 at $0.001 and
+    /// $0.002 per token, not the fixture catalog's cost.
+    #[test]
+    fn cost_tracking_prices_through_a_custom_source() {
+        struct FlatSource;
+
+        impl crate::cost::PricingSource for FlatSource {
+            fn price(&self, model: &str) -> Option<crate::cost::ModelPricing> {
+                (model == CACHE_PRICED_MODEL).then(|| crate::cost::ModelPricing {
+                    input_cost_per_token: 1e-3,
+                    output_cost_per_token: 2e-3,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let capture = CostFieldCapture::default();
+        let subscriber = CostFieldSubscriber::new(capture.clone());
+        let usage = Usage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+            prompt_tokens_details: None,
+            completion_tokens_details: None,
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("gen_ai", "gen_ai.usage.cost" = tracing::field::Empty);
+            record_cost_for_usage(
+                Some(&FlatSource),
+                Some(CACHE_PRICED_MODEL),
+                Some(&usage),
+                "chat",
+                &span,
+                None,
+            );
+        });
+
+        let recorded = capture
+            .0
+            .lock()
+            .expect("test mutex must not be poisoned")
+            .expect("the caller source must price the model");
+        assert!(
+            (recorded - 0.02).abs() < 1e-12,
+            "expected 0.02 from the source, got {recorded}"
+        );
+    }
+
+    /// A cache hit must not be priced: its stored usage came from a provider
+    /// call that was already recorded, and the hit itself cost nothing.
+    #[tokio::test]
+    async fn cost_tracking_does_not_price_a_cache_hit() {
+        use crate::tower::cache::{CacheBackend, CacheConfig, CacheLayer, CacheStateLayer};
+
+        let capture = CostFieldCapture::default();
+        let _subscriber_guard = tracing::subscriber::set_default(CostFieldSubscriber::new(capture.clone()));
+
+        let cache = CacheLayer::new(CacheConfig {
+            max_entries: 10,
+            ttl: std::time::Duration::from_secs(60),
+            backend: CacheBackend::Memory,
+        });
+        let inner = LlmService::new(PricedMockClient { model: "gpt-4".into() });
+        let mut svc = CacheStateLayer.layer(CostTrackingLayer.layer(cache.layer(inner)));
+
+        let span = tracing::info_span!("gen_ai", "gen_ai.usage.cost" = tracing::field::Empty);
+        let _span_guard = span.enter();
+
+        svc.call(LlmRequest::Chat(chat_req("gpt-4")))
+            .await
+            .expect("the miss should succeed");
+        assert!(
+            capture.0.lock().expect("test mutex must not be poisoned").is_some(),
+            "the provider miss must be priced"
+        );
+
+        *capture.0.lock().expect("test mutex must not be poisoned") = None;
+        svc.call(LlmRequest::Chat(chat_req("gpt-4")))
+            .await
+            .expect("the hit should succeed");
+        assert_eq!(
+            *capture.0.lock().expect("test mutex must not be poisoned"),
+            None,
+            "a cache hit must not record a cost",
+        );
     }
 }

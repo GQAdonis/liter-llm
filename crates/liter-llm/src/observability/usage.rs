@@ -41,10 +41,24 @@ use crate::tenant::TenantId;
 /// observability stack. Sinks receive it and translate as needed.
 #[cfg_attr(alef, alef(skip))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UsageEvent {
     /// Tenant that issued the request, when tenant context was attached via
-    /// [`crate::tower::types::LlmRequest::with_tenant_id`].
+    /// [`crate::tower::types::LlmRequest::with_context`] (or
+    /// [`crate::tower::types::LlmRequest::with_tenant_id`]).
     pub tenant_id: Option<TenantId>,
+
+    /// End-user identifier from the request context, when one was attached.
+    ///
+    /// This is the context's [`crate::tenant::TenantContext::user_id`], not the
+    /// caller-controlled `user` field of the request body.
+    #[serde(default)]
+    pub user_id: Option<String>,
+
+    /// Stable, non-secret identifier for the API key that authenticated the
+    /// request, when the request context carried one.
+    #[serde(default)]
+    pub api_key_id: Option<String>,
 
     /// Opaque request identifier.
     ///
@@ -68,6 +82,12 @@ pub struct UsageEvent {
     pub completion_tokens: u64,
     /// Provider-reported cached prompt tokens (zero when not reported).
     pub cached_tokens: u64,
+    /// Prompt tokens written to the provider cache (zero when not reported).
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    /// Reasoning/thinking tokens included in `completion_tokens` (zero when not reported).
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     /// Total tokens (prompt + completion).
     pub total_tokens: u64,
 
@@ -105,10 +125,38 @@ pub struct UsageEvent {
     pub received_at: SystemTime,
 }
 
+impl Default for UsageEvent {
+    fn default() -> Self {
+        Self {
+            tenant_id: None,
+            user_id: None,
+            api_key_id: None,
+            request_id: String::new(),
+            model: String::new(),
+            provider: String::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 0,
+            cost_usd: Decimal::ZERO,
+            cache_state: CacheState::default(),
+            effective_model: None,
+            finish_reason: None,
+            outcome: UsageEventOutcome::Success,
+            latency_ms: 0,
+            metadata: HashMap::new(),
+            received_at: SystemTime::now(),
+        }
+    }
+}
+
 /// Cache outcome for a single request.
 #[cfg_attr(alef, alef(skip))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CacheState {
     /// No cache entry found; request was sent to the provider.
     Miss,
@@ -123,10 +171,21 @@ pub enum CacheState {
     Bypass,
 }
 
+#[cfg_attr(alef, alef(skip))]
+impl CacheState {
+    /// Returns `true` when the response was served from the cache, so no
+    /// provider call produced it and no provider cost was incurred.
+    #[must_use]
+    pub fn is_hit(self) -> bool {
+        matches!(self, Self::ExactHit | Self::SemanticHit | Self::StaleHit)
+    }
+}
+
 /// High-level outcome of the request.
 #[cfg_attr(alef, alef(skip))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum UsageEventOutcome {
     /// Inner service returned a successful response.
     Success,
@@ -178,6 +237,7 @@ impl<T: UsageSink> UsageSinkErased for T {
 /// Error returned by a [`UsageSink`] implementation.
 #[cfg_attr(alef, alef(skip))]
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum UsageSinkError {
     /// The sink's backend failed to accept the event.
     #[error("usage sink backend error: {0}")]
@@ -198,6 +258,8 @@ impl UsageSink for LoggingUsageSink {
         tracing::info!(
             target: "gen_ai.usage",
             tenant_id = event.tenant_id.as_ref().map(|t| t.as_ref()),
+            user_id = event.user_id.as_deref(),
+            api_key_id = event.api_key_id.as_deref(),
             request_id = %event.request_id,
             model = %event.model,
             effective_model = event.effective_model.as_deref(),
@@ -302,5 +364,48 @@ impl UsageSink for MultiUsageSink {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Events serialized before `user_id`/`api_key_id` existed must still load.
+    #[test]
+    fn older_events_without_user_and_key_deserialize() {
+        let event = UsageEvent {
+            tenant_id: Some(TenantId::from("acme")),
+            user_id: None,
+            api_key_id: None,
+            request_id: "req-1".into(),
+            model: "gpt-4".into(),
+            provider: "openai".into(),
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 3,
+            cost_usd: Decimal::ZERO,
+            cache_state: CacheState::Miss,
+            effective_model: None,
+            finish_reason: None,
+            outcome: UsageEventOutcome::Success,
+            latency_ms: 1,
+            metadata: HashMap::new(),
+            received_at: SystemTime::UNIX_EPOCH,
+        };
+
+        let mut old = serde_json::to_value(&event).expect("event serializes");
+        let object = old.as_object_mut().expect("event is an object");
+        object.remove("user_id");
+        object.remove("api_key_id");
+
+        let decoded: UsageEvent = serde_json::from_value(old).expect("older event deserializes");
+        assert_eq!(decoded.tenant_id, Some(TenantId::from("acme")));
+        assert!(decoded.user_id.is_none());
+        assert!(decoded.api_key_id.is_none());
+        assert_eq!(decoded.request_id, "req-1");
     }
 }

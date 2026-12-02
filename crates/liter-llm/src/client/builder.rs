@@ -33,9 +33,11 @@ use std::time::Duration;
 use secrecy::SecretString;
 
 use crate::auth::CredentialProvider;
+use crate::cost::PricingSource;
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 use crate::error::Result;
 use crate::http::transport::TransportConfig;
+use crate::provider::OutboundPolicy;
 #[cfg(feature = "tower")]
 use crate::tower::{BudgetConfig, CacheConfig, CacheStore, InFlightLimitConfig, LlmHook, RateLimitConfig};
 
@@ -92,9 +94,11 @@ pub struct ClientBuilder<K = NoApiKey, P = NoProvider> {
     max_retries: u32,
     max_response_bytes: Option<usize>,
     blocked_networks: Option<Vec<String>>,
+    outbound_policy: Option<Arc<OutboundPolicy>>,
     transport: TransportConfig,
     load_env: bool,
     credential_provider: Option<Arc<dyn CredentialProvider>>,
+    pricing: Option<Arc<dyn PricingSource>>,
     #[cfg(feature = "tower")]
     cache_config: Option<CacheConfig>,
     #[cfg(feature = "tower")]
@@ -134,9 +138,11 @@ impl ClientBuilder<NoApiKey, NoProvider> {
             max_retries: 3,
             max_response_bytes: None,
             blocked_networks: None,
+            outbound_policy: None,
             transport: TransportConfig::default(),
             load_env: false,
             credential_provider: None,
+            pricing: None,
             #[cfg(feature = "tower")]
             cache_config: None,
             #[cfg(feature = "tower")]
@@ -187,9 +193,11 @@ impl<K, P> ClientBuilder<K, P> {
             max_retries: self.max_retries,
             max_response_bytes: self.max_response_bytes,
             blocked_networks: self.blocked_networks,
+            outbound_policy: self.outbound_policy,
             transport: self.transport,
             load_env: self.load_env,
             credential_provider: self.credential_provider,
+            pricing: self.pricing,
             #[cfg(feature = "tower")]
             cache_config: self.cache_config,
             #[cfg(feature = "tower")]
@@ -234,9 +242,11 @@ impl<K, P> ClientBuilder<K, P> {
             max_retries: self.max_retries,
             max_response_bytes: self.max_response_bytes,
             blocked_networks: self.blocked_networks,
+            outbound_policy: self.outbound_policy,
             transport: self.transport,
             load_env: self.load_env,
             credential_provider: self.credential_provider,
+            pricing: self.pricing,
             #[cfg(feature = "tower")]
             cache_config: self.cache_config,
             #[cfg(feature = "tower")]
@@ -313,6 +323,14 @@ impl<K, P> ClientBuilder<K, P> {
         self
     }
 
+    /// Apply `policy` to this client instead of the process-wide outbound policy.
+    ///
+    /// See [`ClientConfigBuilder::outbound_policy`](super::config::ClientConfigBuilder::outbound_policy).
+    pub fn outbound_policy(mut self, policy: Arc<OutboundPolicy>) -> Self {
+        self.outbound_policy = Some(policy);
+        self
+    }
+
     /// Set HTTP connection pooling, TCP keepalive, DNS caching, and version selection.
     pub fn transport(mut self, config: TransportConfig) -> Self {
         self.transport = config;
@@ -338,6 +356,16 @@ impl<K, P> ClientBuilder<K, P> {
     /// instead of using the static API key for authentication.
     pub fn credential_provider(mut self, provider: Arc<dyn CredentialProvider>) -> Self {
         self.credential_provider = Some(provider);
+        self
+    }
+
+    /// Set a caller-supplied pricing source for cost accounting.
+    ///
+    /// Cost, budget and cost-rate-limit middleware consult the source before
+    /// the embedded catalog, falling back to the catalog when it returns
+    /// `None`. See [`PricingSource`].
+    pub fn pricing_source(mut self, source: Arc<dyn PricingSource>) -> Self {
+        self.pricing = Some(source);
         self
     }
 
@@ -447,10 +475,20 @@ impl ClientBuilder<WithApiKey, WithProvider> {
             max_retries: self.max_retries,
             max_response_bytes: self.max_response_bytes,
             blocked_networks: self.blocked_networks,
+            outbound_policy: self.outbound_policy,
             extra_headers: Vec::new(),
             credential_provider: self.credential_provider,
+            automatic_credential_provider: None,
+            provider_adapter: None,
+            provider_registry: None,
+            reasoning: None,
+            adapt_tool_schemas: true,
+            pricing: self.pricing,
             load_env: self.load_env,
             transport: self.transport,
+            http_transport: None,
+            http_stream_transport: None,
+            http_retry_policy: crate::http::retry::HttpRetryPolicy::default(),
             bedrock_region: None,
             bedrock_cross_region_prefix: None,
             bedrock_access_key_id: None,
@@ -504,6 +542,28 @@ mod tests {
             ClientBuilder::new().connect_timeout,
             ClientConfigBuilder::new("sk-test").build().connect_timeout
         );
+    }
+
+    struct NoPricing;
+
+    impl PricingSource for NoPricing {
+        fn price(&self, _model: &str) -> Option<crate::cost::ModelPricing> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_pricing_source_is_unset_by_default_and_reaches_the_config() {
+        assert!(ClientBuilder::new().pricing.is_none());
+        assert!(ClientConfigBuilder::new("sk-test").build().pricing_source().is_none());
+
+        let source: Arc<dyn PricingSource> = Arc::new(NoPricing);
+        let builder = ClientBuilder::new().pricing_source(Arc::clone(&source));
+        let configured = builder.pricing.as_ref().expect("builder must retain the source");
+        assert!(Arc::ptr_eq(configured, &source));
+
+        let config = ClientConfigBuilder::new("sk-test").pricing_source(source).build();
+        assert!(config.pricing_source().is_some());
     }
 
     // `api_key()` and `provider()` each make a new builder of another type. The value set before
@@ -564,6 +624,24 @@ mod tests {
             .build()
             .expect("build the client");
         assert_eq!(client.config.blocked_networks, Some(networks()));
+    }
+
+    #[cfg(feature = "native-http")]
+    #[test]
+    fn outbound_policy_set_on_the_builder_reaches_the_client() {
+        let client = ClientBuilder::new()
+            .api_key("sk-test")
+            .provider("openai")
+            .outbound_policy(Arc::new(OutboundPolicy::DenyPrivate))
+            .build()
+            .expect("build the client");
+        assert!(
+            client
+                .config
+                .outbound_policy()
+                .is_some_and(|policy| matches!(policy.as_ref(), OutboundPolicy::DenyPrivate)),
+            "the type-state builder must carry the policy onto the client"
+        );
     }
 
     #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]

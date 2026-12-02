@@ -72,17 +72,20 @@ pub mod util;
 pub mod vectorstore;
 
 pub use client::{
-    BatchClient, BedrockConfig, BoxFuture, BoxStream, ClientBuilder, ClientConfig, ClientConfigBuilder, FileClient,
-    FileConfig, LlmBudgetConfig, LlmCacheConfig, LlmClient, LlmClientRaw, LlmConfig, LlmInFlightLimitConfig,
-    LlmProviderConfig, LlmRateLimitConfig, ResponseClient,
+    BatchClient, BedrockConfig, BoxFuture, BoxStream, CallOptions, ClientBuilder, ClientConfig, ClientConfigBuilder,
+    FileClient, FileConfig, LlmBudgetConfig, LlmCacheConfig, LlmClient, LlmClientRaw, LlmConfig,
+    LlmInFlightLimitConfig, LlmProviderConfig, LlmRateLimitConfig, ResponseClient,
 };
 // ~keep Batch polling helpers are binding-public and used by every language binding.
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 pub use client::{BatchWaitError, WaitForBatchConfig};
+pub use http::retry::HttpRetryPolicy;
 /// Shared incremental SSE framing for host-owned native provider adapters.
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 pub use http::streaming::{SseDecoder, SseEvent};
-pub use http::transport::TransportConfig;
+pub use http::transport::{
+    HttpTransport, TransportBody, TransportConfig, TransportError, TransportFuture, TransportResponse,
+};
 // ~keep DefaultClient requires an HTTP stack: reqwest on native or browser fetch on WASM.
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 pub use client::DefaultClient;
@@ -94,7 +97,7 @@ pub use bindings::{ClientOptions, create_client, create_client_from_json};
 // ~keep ManagedClient requires both native HTTP and Tower middleware.
 #[cfg(all(feature = "native-http", feature = "tower"))]
 pub use client::managed::ManagedClient;
-pub use error::{LiterLlmError, Result};
+pub use error::{LiterLlmError, Result, UpstreamError};
 // ~keep Export only Tower config DTOs at root; Layer/Service composition is not FFI-friendly.
 #[cfg(feature = "tower")]
 pub use tower::{BudgetConfig, CacheBackend, CacheConfig, Enforcement, InFlightLimitConfig, RateLimitConfig};
@@ -106,8 +109,8 @@ pub use tower::{
 };
 // ~keep Re-export provider helpers that are public API while the module stays pub(crate).
 pub use cost::{
-    CatalogInfo, CatalogModel, ModelInfo, ModelTier, catalog_info, completion_cost, completion_cost_with_cache,
-    completion_cost_with_cache_details, exact_model_info, list_catalog_models, model_info,
+    CatalogInfo, CatalogModel, ModelInfo, ModelTier, PricingSource, catalog_info, completion_cost,
+    completion_cost_with_cache, completion_cost_with_cache_details, exact_model_info, list_catalog_models, model_info,
 };
 // ~keep Runtime catalog refresh surface. Always compiled so it reaches every
 // ~keep binding; refresh is a runtime toggle (off by default), and the network
@@ -120,8 +123,8 @@ pub use provider::custom::{
     AuthHeaderFormat, CustomProviderConfig, register_custom_provider, unregister_custom_provider,
 };
 pub use provider::{
-    AuthConfig, AuthType, ProviderCapabilities, ProviderConfig, StreamFormat, all_providers, capabilities,
-    complex_provider_names,
+    AuthConfig, AuthType, ProviderAdapter, ProviderCapabilities, ProviderConfig, ProviderRegistry, RegisteredProvider,
+    StreamFormat, all_providers, capabilities, complex_provider_names, validate_tools,
 };
 #[cfg(feature = "tokenizer")]
 pub use tokenizer::{count_request_tokens, count_tokens};

@@ -98,6 +98,102 @@ fn base_url_custom_location() {
 }
 
 #[test]
+fn base_url_global_location_has_no_region_prefix() {
+    let p = VertexAiProvider::new("my-proj", "global");
+    assert_eq!(
+        p.base_url(),
+        "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global"
+    );
+}
+
+#[test]
+fn build_url_claude_chat_uses_the_anthropic_publisher() {
+    let p = provider();
+    assert_eq!(
+        p.build_url("/chat/completions", "claude-sonnet-4-5"),
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/test-project/locations/us-central1/publishers/anthropic/models/claude-sonnet-4-5:rawPredict"
+    );
+}
+
+#[test]
+fn build_stream_url_claude_uses_stream_raw_predict() {
+    let p = provider();
+    assert_eq!(
+        p.build_stream_url("/chat/completions", "claude-sonnet-4-5"),
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/test-project/locations/us-central1/publishers/anthropic/models/claude-sonnet-4-5:streamRawPredict"
+    );
+}
+
+#[test]
+fn build_stream_url_claude_global_uses_the_global_host() {
+    let p = VertexAiProvider::new("my-proj", "global");
+    assert_eq!(
+        p.build_stream_url("/chat/completions", "claude-sonnet-4-5"),
+        "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/publishers/anthropic/models/claude-sonnet-4-5:streamRawPredict"
+    );
+}
+
+#[test]
+fn transform_request_claude_keeps_stream_and_drops_only_the_model() {
+    let mut body = json!({
+        "model": "claude-sonnet-4-5",
+        "stream": true,
+        "messages": [
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}]
+            },
+            {"role": "user", "content": "Weather in Paris?"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Current weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }]
+    });
+
+    provider()
+        .transform_request(&mut body)
+        .expect("Claude request transform");
+
+    assert_eq!(body["anthropic_version"], "vertex-2023-10-16");
+    assert!(body.get("model").is_none(), "Vertex names the model in the URL: {body}");
+    assert_eq!(body["stream"], json!(true), "Vertex reads stream from the body: {body}");
+    assert_eq!(body["system"][0]["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["tools"][0]["name"], "get_weather");
+    assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+    assert!(body["max_tokens"].is_u64(), "Anthropic requires max_tokens: {body}");
+}
+
+#[test]
+fn transform_request_claude_keeps_reserved_keys_out_of_extra_body() {
+    let mut body = json!({
+        "model": "claude-sonnet-4-5",
+        "stream": false,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "extra_body": {
+            "model": "claude-sonnet-4-5",
+            "stream": false,
+            "output_config": {"effort": "low"}
+        }
+    });
+
+    provider()
+        .transform_request(&mut body)
+        .expect("Claude request transform");
+
+    // The client merges `extra_body` into the root after this transform, so the
+    // reserved keys must be gone before that merge.
+    assert!(body["extra_body"].get("model").is_none(), "{body}");
+    assert!(body["extra_body"].get("stream").is_none(), "{body}");
+    assert_eq!(body["extra_body"]["output_config"], json!({"effort": "low"}));
+}
+
+#[test]
 fn build_url_returns_empty_without_base() {
     let p = provider_without_project();
     let url = p.build_url("/chat/completions", "gemini-2.0-flash");
@@ -314,10 +410,151 @@ fn transform_request_with_tool_calls() {
     assert_eq!(tool_turn["role"], "user");
     let fn_resp = &tool_turn["parts"][0]["functionResponse"];
     assert_eq!(fn_resp["name"], "get_weather");
+    assert_eq!(fn_resp["response"]["result"], "Sunny, 22°C");
+}
+
+/// The exact `functionResponse` for a tool result mixing text, a data-URL image,
+/// a remote image, a document and audio: text goes in `response.result.text`, and
+/// each media part is an `inlineData`/`fileData` entry referenced by `$ref`. Before
+/// the fix the whole OpenAI parts array was serialised into `response.result`.
+#[test]
+fn transform_request_tool_result_multimodal_parts_use_function_response_parts() {
+    let mut body = json!({
+        "messages": [
+            {"role": "user", "content": "Fetch the artifacts"},
+            {"role": "assistant", "content": null, "tool_calls": [tool_call("call_art", "get_artifacts")]},
+            {
+                "role": "tool",
+                "tool_call_id": "call_art",
+                "content": [
+                    {"type": "text", "text": "Chart and source:"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc123"}},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/photo.jpg"}},
+                    {"type": "document", "document": {
+                        "data": "JVBERi0xLjQ=",
+                        "media_type": "application/pdf"
+                    }},
+                    {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                ]
+            }
+        ]
+    });
+
+    provider().transform_request(&mut body).expect("transform_request");
+
+    assert_eq!(
+        body["contents"][2],
+        json!({
+            "role": "user",
+            "parts": [{
+                "functionResponse": {
+                    "name": "get_artifacts",
+                    "response": {
+                        "result": {
+                            "text": "Chart and source:",
+                            "media": [
+                                {"$ref": "tool_result_1"},
+                                {"$ref": "tool_result_2"},
+                                {"$ref": "tool_result_3"},
+                                {"$ref": "tool_result_4"}
+                            ]
+                        }
+                    },
+                    "parts": [
+                        {"inlineData": {
+                            "mimeType": "image/png",
+                            "data": "abc123",
+                            "displayName": "tool_result_1"
+                        }},
+                        {"fileData": {
+                            "mimeType": "image/jpeg",
+                            "fileUri": "https://example.com/photo.jpg",
+                            "displayName": "tool_result_2"
+                        }},
+                        {"inlineData": {
+                            "mimeType": "application/pdf",
+                            "data": "JVBERi0xLjQ=",
+                            "displayName": "tool_result_3"
+                        }},
+                        {"inlineData": {
+                            "mimeType": "audio/wav",
+                            "data": "UklGRg==",
+                            "displayName": "tool_result_4"
+                        }}
+                    ]
+                }
+            }]
+        })
+    );
+}
+
+/// The image no longer reaches the API as OpenAI-shaped JSON or base64 text inside
+/// `response.result` (the issue's regression case).
+#[test]
+fn transform_request_tool_result_image_keeps_base64_out_of_response_result() {
+    let mut body = json!({
+        "messages": [{
+            "role": "tool",
+            "tool_call_id": "call_shot",
+            "content": [
+                {"type": "text", "text": "Screenshot"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,c2VjcmV0"}}
+            ]
+        }]
+    });
+
+    provider().transform_request(&mut body).expect("transform_request");
+
+    let function_response = &body["contents"][0]["parts"][0]["functionResponse"];
+    let result = function_response["response"]["result"].to_string();
+    assert!(!result.contains("image_url"), "got: {result}");
+    assert!(!result.contains("c2VjcmV0"), "got: {result}");
+    assert_eq!(
+        function_response["parts"][0]["inlineData"],
+        json!({"mimeType": "image/png", "data": "c2VjcmV0", "displayName": "tool_result_1"})
+    );
+}
+
+/// Revert line: make `gemini_tool_result` fall back to `content.clone()` for every
+/// array instead of rejecting an unknown part type.
+#[test]
+fn transform_request_tool_result_unknown_part_is_a_bad_request() {
+    let mut body = json!({
+        "messages": [{
+            "role": "tool",
+            "tool_call_id": "call_odd",
+            "content": [{"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}]
+        }]
+    });
+
+    let err = provider()
+        .transform_request(&mut body)
+        .expect_err("Gemini tool results have no video part");
+    assert!(err.to_string().contains("Gemini"), "got: {err}");
+    assert!(err.to_string().contains("video_url"), "got: {err}");
 }
 
 fn tool_call(id: &str, name: &str) -> serde_json::Value {
     json!({"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}})
+}
+
+#[test]
+fn transform_request_plain_tool_call_id_emits_no_thought_signature() {
+    let mut body = json!({
+        "messages": [
+            {"role": "user", "content": "What is the weather in Berlin?"},
+            {"role": "assistant", "content": null, "tool_calls": [tool_call("call_get_weather_0", "get_weather")]}
+        ]
+    });
+
+    provider().transform_request(&mut body).expect("transform_request");
+
+    let part = &body["contents"][1]["parts"][0];
+    assert_eq!(part["functionCall"]["name"], "get_weather");
+    assert!(
+        part.get("thoughtSignature").is_none(),
+        "a tool call id without a signature must not emit thoughtSignature: {part}"
+    );
 }
 
 fn function_response_names(body: &serde_json::Value) -> Vec<String> {
@@ -777,7 +1014,7 @@ fn gemini_stream_invalid_api_key_is_authentication() {
     let event = r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com"}]}}"#;
     let err = provider().parse_stream_event(event).unwrap_err();
     assert!(
-        matches!(&err, crate::error::LiterLlmError::Authentication { status: 400, message }
+        matches!(&err, crate::error::LiterLlmError::Authentication { status: 400, message, ..}
             if message == "API key not valid. Please pass a valid API key."),
         "got: {err:?}"
     );
@@ -1009,5 +1246,120 @@ fn next_models_page_url_is_none_on_the_last_page() {
     assert_eq!(
         p.next_models_page_url("https://h/m", &json!({"nextPageToken": ""})),
         None
+    );
+}
+
+#[test]
+fn gemini_request_keeps_system_content_parts() {
+    let mut body = json!({
+        "model": "gemini-2.5-flash",
+        "messages": [
+            {"role": "system", "content": [
+                {"type": "text", "text": "Be terse."},
+                {"type": "text", "text": ""},
+                {"type": "text", "text": "Answer in French."}
+            ]},
+            {"role": "user", "content": "hi"}
+        ]
+    });
+
+    transform_gemini_request(&mut body).expect("request should transform");
+
+    assert_eq!(
+        body["systemInstruction"]["parts"],
+        json!([{"text": "Be terse."}, {"text": "Answer in French."}])
+    );
+}
+
+#[test]
+fn gemini_request_keeps_assistant_content_parts() {
+    let mut body = json!({
+        "model": "gemini-2.5-flash",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Bonjour."}]},
+            {"role": "user", "content": "again"}
+        ]
+    });
+
+    transform_gemini_request(&mut body).expect("request should transform");
+
+    assert_eq!(
+        body["contents"][1],
+        json!({"role": "model", "parts": [{"text": "Bonjour."}]})
+    );
+}
+
+/// Gemini `parameters` is the OpenAPI 3.0 subset: the adapter inlines `$ref`, drops `$defs` and
+/// `$schema`, turns `const` into `enum`, `oneOf` into `anyOf`, and a nullable type array into
+/// `type` plus `nullable`.
+#[test]
+fn transform_request_rewrites_tool_parameters_for_gemini() {
+    let p = provider();
+    let model = "gemini-2.5-flash";
+    let mut body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": crate::provider::tool_schema::representative_schema()
+            }
+        }]
+    });
+
+    crate::provider::tool_schema::adapt_for_provider(&p, &mut body, model).expect("the schema is representable");
+    p.transform_request(&mut body)
+        .expect("transform_request should not fail");
+
+    let parameters = &body["tools"][0]["functionDeclarations"][0]["parameters"];
+    assert!(parameters.get("$defs").is_none(), "`$defs` is inlined away");
+    assert!(parameters.get("$schema").is_none(), "`$schema` is dropped");
+    assert_eq!(parameters["properties"]["pet"]["type"], "object");
+    assert_eq!(parameters["properties"]["pet"]["properties"]["name"]["type"], "string");
+    assert_eq!(parameters["properties"]["mode"]["enum"], json!(["fast"]));
+    assert!(parameters["properties"]["either"].get("oneOf").is_none());
+    assert_eq!(
+        parameters["properties"]["either"]["anyOf"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(parameters["properties"]["home"]["properties"]["city"]["type"], "string");
+    assert_eq!(parameters["properties"]["home"]["properties"]["city"]["nullable"], true);
+    assert_eq!(parameters["properties"]["home"]["properties"]["city"]["format"], "city");
+}
+
+/// A recursive `$ref` has no `parameters` spelling: the request fails locally instead of
+/// reaching Gemini to be rejected.
+#[test]
+fn transform_request_rejects_a_recursive_tool_parameters_ref() {
+    let p = provider();
+    let model = "gemini-2.5-flash";
+    let mut body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "tree",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"node": {"$ref": "#/$defs/Node"}},
+                    "$defs": {
+                        "Node": {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node"}}}
+                    }
+                }
+            }
+        }]
+    });
+
+    let error = crate::provider::tool_schema::adapt_for_provider(&p, &mut body, model)
+        .expect_err("a recursive ref is unrepresentable");
+    assert_eq!(error.status_code(), 400);
+    let message = error.to_string();
+    assert!(message.contains("tree"), "the error names the tool: {message}");
+    assert!(
+        message.contains("$defs/Node"),
+        "the error names the reference: {message}"
     );
 }

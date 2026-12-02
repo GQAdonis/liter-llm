@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::error::Result;
-use crate::provider::Provider;
+use crate::provider::{Endpoint, NO_OPENAI_COMPAT_ROUTE, Provider};
 use crate::types::ChatCompletionChunk;
 
 use super::vertex::{parse_gemini_stream_event, transform_gemini_request, transform_gemini_response};
@@ -58,7 +58,17 @@ impl Provider for GoogleAiProvider {
         "google_ai"
     }
 
+    /// Google AI Studio's native API has no OpenAI batch, files or responses route.
+    fn unrouted_endpoints(&self) -> &[Endpoint] {
+        NO_OPENAI_COMPAT_ROUTE
+    }
+
     fn reports_invalid_key_as_400(&self) -> bool {
+        true
+    }
+
+    /// Gemini replays the `thoughtSignature` of each function-call part.
+    fn accepts_thought_signatures(&self) -> bool {
         true
     }
 
@@ -279,6 +289,34 @@ mod tests {
     /// Shared with vertex.rs via `transform_gemini_request`; exercised here too since
     /// GoogleAiProvider is a distinct entry point a caller can hit directly.
     #[test]
+    fn transform_request_tool_result_image_uses_function_response_parts() {
+        let p = provider();
+        let mut body = json!({
+            "messages": [{
+                "role": "tool",
+                "tool_call_id": "call_shot",
+                "content": [
+                    {"type": "text", "text": "Screenshot"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc123"}}
+                ]
+            }]
+        });
+
+        p.transform_request(&mut body)
+            .expect("transform_request should not fail");
+
+        let function_response = &body["contents"][0]["parts"][0]["functionResponse"];
+        assert_eq!(
+            function_response["response"]["result"],
+            json!({"text": "Screenshot", "media": [{"$ref": "tool_result_1"}]})
+        );
+        assert_eq!(
+            function_response["parts"][0]["inlineData"],
+            json!({"mimeType": "image/png", "data": "abc123", "displayName": "tool_result_1"})
+        );
+    }
+
+    #[test]
     fn transform_request_logprobs_maps_to_response_logprobs() {
         let p = provider();
         let mut body = json!({
@@ -373,7 +411,7 @@ mod tests {
         let event = r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com"}]}}"#;
         let err = provider().parse_stream_event(event).unwrap_err();
         assert!(
-            matches!(&err, crate::error::LiterLlmError::Authentication { status: 400, message }
+            matches!(&err, crate::error::LiterLlmError::Authentication { status: 400, message, ..}
                 if message == "API key not valid. Please pass a valid API key."),
             "got: {err:?}"
         );

@@ -50,7 +50,10 @@ impl Provider for MistralProvider {
     ///
     /// - Maps `tool_choice: "required"` to `"any"` (Mistral's equivalent).
     /// - Strips the unsupported `logit_bias` parameter.
+    /// - A `tool` result may carry text parts; an image, document or audio part is a
+    ///   `BadRequest` naming it, because Mistral's tool message has no block for it.
     fn transform_request(&self, body: &mut Value) -> Result<()> {
+        crate::provider::tool_result::ensure_text_only_tool_results("Mistral", body)?;
         if let Some(obj) = body.as_object_mut() {
             if let Some(tc) = obj.get_mut("tool_choice")
                 && tc.as_str() == Some("required")
@@ -133,6 +136,26 @@ mod tests {
         assert_eq!(body["tool_choice"], "any");
     }
 
+    /// Revert line: drop the `ensure_text_only_tool_results` call from
+    /// `MistralProvider::transform_request` to forward the image part.
+    #[test]
+    fn test_mistral_transform_request_rejects_non_text_tool_result() {
+        let provider = MistralProvider;
+        let mut body = json!({
+            "model": "mistral-large-latest",
+            "messages": [{
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
+            }]
+        });
+        let err = provider
+            .transform_request(&mut body)
+            .expect_err("Mistral tool messages take text only");
+        assert!(err.to_string().contains("Mistral"), "got: {err}");
+        assert!(err.to_string().contains("image_url"), "got: {err}");
+    }
+
     #[test]
     fn test_mistral_transform_request_preserves_other_tool_choices() {
         let provider = MistralProvider;
@@ -201,5 +224,26 @@ mod tests {
         });
         provider.transform_request(&mut body).expect("transform should succeed");
         assert!(body.get("tool_choice").is_none());
+    }
+
+    /// Mistral takes JSON Schema in `tools[].function.parameters`, so the adapter leaves it alone.
+    #[test]
+    fn test_mistral_keeps_json_schema_tool_parameters() {
+        let provider = MistralProvider;
+        let schema = crate::provider::tool_schema::representative_schema();
+        let mut body = json!({
+            "model": "mistral-large-latest",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "lookup", "strict": true, "parameters": schema}
+            }]
+        });
+
+        crate::provider::tool_schema::adapt_for_provider(&provider, &mut body, "mistral-large-latest")
+            .expect("Mistral takes JSON Schema");
+        provider.transform_request(&mut body).expect("transform should succeed");
+
+        assert_eq!(body["tools"][0]["function"]["parameters"], schema);
     }
 }

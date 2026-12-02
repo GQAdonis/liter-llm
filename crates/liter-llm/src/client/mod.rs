@@ -10,6 +10,8 @@ pub mod llm_config;
 /// Tower-backed managed client wired with rate limit, cache, routing, etc.
 #[cfg(all(feature = "native-http", feature = "tower"))]
 pub mod managed;
+/// Options for a single call ([`CallOptions`]).
+pub mod options;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -35,11 +37,11 @@ use crate::types::{
 };
 
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
-use crate::auth::Credential;
+use crate::auth::{Credential, CredentialContext, CredentialProvider};
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 use crate::http;
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
-use crate::provider::{self, OpenAiCompatibleProvider, OpenAiProvider, Provider};
+use crate::provider::{self, AdapterProvider, OpenAiCompatibleProvider, OpenAiProvider, Provider, ProviderAdapter};
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 use secrecy::ExposeSecret;
 
@@ -50,6 +52,7 @@ pub use llm_config::{
     BedrockConfig, LlmBudgetConfig, LlmCacheConfig, LlmConfig, LlmInFlightLimitConfig, LlmProviderConfig,
     LlmRateLimitConfig,
 };
+pub use options::CallOptions;
 
 use crate::types::batch::BatchStatus;
 use std::time::Duration;
@@ -87,6 +90,7 @@ impl Default for WaitForBatchConfig {
 /// every language binding without a shim. `Duration` fields are expressed
 /// as `f64` seconds; `LiterLlmError` is flattened to `message` + `code`.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum BatchWaitError {
     /// Batch reached a terminal failure state.
     #[error("batch reached terminal failure state: {status:?}")]
@@ -171,6 +175,63 @@ fn str_pair(pair: &(String, String)) -> (&str, &str) {
     (pair.0.as_str(), pair.1.as_str())
 }
 
+/// The per-request header Anthropic gates beta features behind.
+const ANTHROPIC_BETA_HEADER: &str = "anthropic-beta";
+
+/// Merge the caller-configured `anthropic-beta` values with the ones computed for a request.
+///
+/// Configured values come first, then computed ones, with duplicates dropped, so a beta the
+/// caller set at client level survives a request that needs its own beta. With no computed
+/// beta the configured header passes through unchanged, as it did as a default header.
+#[cfg(any(feature = "native-http", feature = "wasm-http"))]
+fn merge_beta_headers(configured: &[(String, String)], dynamic: Vec<(String, String)>) -> Vec<(String, String)> {
+    let is_beta = |name: &str| name.eq_ignore_ascii_case(ANTHROPIC_BETA_HEADER);
+
+    // ~keep Non-beta dynamic headers are unrelated to this merge and must survive it.
+    let mut result: Vec<(String, String)> = dynamic.iter().filter(|(name, _)| !is_beta(name)).cloned().collect();
+
+    let dynamic_betas: Vec<&str> = dynamic
+        .iter()
+        .filter(|(name, _)| is_beta(name))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if dynamic_betas.is_empty() {
+        // ~keep The request carries no beta of its own, so leave the configured
+        // ~keep default header in place rather than rebuilding it from the raw
+        // ~keep config list, which can reintroduce values the default HeaderMap
+        // ~keep already collapsed to the last one.
+        return result;
+    }
+
+    // ~keep Client construction uses `HeaderMap::insert`, so only the last
+    // ~keep configured value is on the wire; merge that one, not every earlier
+    // ~keep duplicate.
+    let configured_beta = configured
+        .iter()
+        .rev()
+        .find(|(name, _)| is_beta(name))
+        .map(|(_, value)| value.as_str());
+
+    let mut betas: Vec<String> = Vec::new();
+    for value in configured_beta.into_iter().chain(dynamic_betas) {
+        for beta in value.split(',').map(str::trim).filter(|beta| !beta.is_empty()) {
+            if !betas.iter().any(|existing| existing == beta) {
+                betas.push(beta.to_owned());
+            }
+        }
+    }
+
+    if !betas.is_empty() {
+        let name = dynamic
+            .iter()
+            .find(|(name, _)| is_beta(name))
+            .map_or_else(|| ANTHROPIC_BETA_HEADER.to_owned(), |(name, _)| name.clone());
+        result.push((name, betas.join(",")));
+    }
+
+    result
+}
+
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 fn provider_auth_header(provider: &dyn Provider, api_key: &str) -> Option<(String, String)> {
     (!api_key.is_empty())
@@ -242,8 +303,11 @@ fn parse_chat_stream_event(
     let mut state = state.lock().map_err(|_| LiterLlmError::InternalError {
         message: "chat stream state lock poisoned".into(),
     })?;
-    attribute_chat_model(provider, &mut chunk.model, &state.model);
-    if matches!(provider.name(), "google_ai" | "vertex_ai") {
+    let anthropic_stream = provider.stream_is_anthropic(&state.model);
+    if !anthropic_stream {
+        attribute_chat_model(provider, &mut chunk.model, &state.model);
+    }
+    if matches!(provider.name(), "google_ai" | "vertex_ai") && !anthropic_stream {
         state.model.clone_from(&chunk.model);
         finish_gemini_tool_stream(&mut chunk, &mut state.gemini_tool_call_seen);
         state.tool_calls.renumber(&mut chunk);
@@ -268,23 +332,30 @@ fn parse_chat_stream_event(
     Ok(Some(chunk))
 }
 
-/// The event reader of one Bedrock stream.
+/// The event reader of one chat stream that uses [`provider::StreamFormat::AwsEventStream`].
 ///
-/// The reader owns the tool call numbering of its stream, and numbers the tool calls of every
-/// event it reads among the tool calls of the stream. Make one reader for each stream.
+/// The reader owns the tool call numbering of its stream and, for a provider that numbers its
+/// tool calls by content block, numbers the tool calls of every event it reads among the tool
+/// calls of the stream. A provider that numbers them itself, an adapter included, keeps its
+/// indices. Make one reader for each stream.
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
-fn bedrock_stream_reader() -> impl Fn(&str, &str) -> Result<Option<ChatCompletionChunk>> + Send + 'static {
+fn eventstream_reader(
+    provider: Arc<dyn Provider>,
+) -> impl Fn(&str, &str) -> Result<Option<ChatCompletionChunk>> + Send + 'static {
     let tool_calls = std::sync::Mutex::new(provider::ToolCallNumbering::default());
+    let renumbers = provider.numbers_eventstream_tool_calls_by_block();
     move |event_type: &str, payload: &str| {
-        let Some(mut chunk) = provider::bedrock::parse_bedrock_stream_event(event_type, payload)? else {
+        let Some(mut chunk) = provider.parse_eventstream_event(event_type, payload)? else {
             return Ok(None);
         };
-        tool_calls
-            .lock()
-            .map_err(|_| LiterLlmError::InternalError {
-                message: "chat stream state lock poisoned".into(),
-            })?
-            .renumber(&mut chunk);
+        if renumbers {
+            tool_calls
+                .lock()
+                .map_err(|_| LiterLlmError::InternalError {
+                    message: "chat stream state lock poisoned".into(),
+                })?
+                .renumber(&mut chunk);
+        }
         Ok(Some(chunk))
     }
 }
@@ -330,6 +401,45 @@ fn requires_terminal_chat_chunk(provider: &dyn Provider) -> bool {
     matches!(provider.name(), "anthropic" | "google_ai" | "vertex_ai" | "cohere")
         || provider.stream_has_final_event()
         || matches!(provider.stream_format(), provider::StreamFormat::AwsEventStream)
+}
+
+/// Applies a provider's error mapping to every error item of its chat stream.
+///
+/// A mid-stream error is produced after the response was accepted, so the mapping that runs
+/// around the request must also run on the stream's error items: the event parser's rejection
+/// and the EventStream decoder's exception and error frames both reach the caller this way.
+/// Successful chunks pass through unchanged.
+#[cfg(any(feature = "native-http", feature = "wasm-http"))]
+struct MapStreamError {
+    inner: BoxStream<'static, Result<ChatCompletionChunk>>,
+    provider: Arc<dyn Provider>,
+}
+
+#[cfg(any(feature = "native-http", feature = "wasm-http"))]
+impl MapStreamError {
+    fn wrap(
+        inner: BoxStream<'static, Result<ChatCompletionChunk>>,
+        provider: Arc<dyn Provider>,
+    ) -> BoxStream<'static, Result<ChatCompletionChunk>> {
+        Box::pin(Self { inner, provider })
+    }
+}
+
+#[cfg(any(feature = "native-http", feature = "wasm-http"))]
+impl Stream for MapStreamError {
+    type Item = Result<ChatCompletionChunk>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Err(error))) => {
+                let mapped = self.provider.transform_error(error);
+                Poll::Ready(Some(Err(mapped)))
+            }
+            other => other,
+        }
+    }
 }
 
 /// Turns a clean end of a chat stream into [`LiterLlmError::Streaming`] when no
@@ -404,18 +514,91 @@ impl Stream for RequireTerminalChunk {
     }
 }
 
-/// Remove `thinking_blocks` from every message of a chat body bound for a provider whose
-/// transform does not consume them ([`Provider::accepts_thinking_blocks`]).
-fn strip_unaccepted_thinking_blocks(prov: &dyn Provider, body: &mut serde_json::Value) {
-    if prov.accepts_thinking_blocks() {
+/// Remove provider-specific assistant-message fields from a chat body bound for a
+/// provider whose transform does not consume them: `thinking_blocks`
+/// ([`Provider::accepts_thinking_blocks`]), `thought_signatures`
+/// ([`Provider::accepts_thought_signatures`]), the hosted tool blocks of
+/// `server_tool_blocks`, and the response-only `citations`.
+#[cfg(any(feature = "native-http", feature = "wasm-http"))]
+fn strip_unaccepted_message_fields(prov: &dyn Provider, body: &mut serde_json::Value) {
+    let keep_thinking_blocks = prov.accepts_thinking_blocks();
+    let keep_thought_signatures = prov.accepts_thought_signatures();
+    if keep_thinking_blocks && keep_thought_signatures {
         return;
     }
     let Some(messages) = body.get_mut("messages").and_then(serde_json::Value::as_array_mut) else {
         return;
     };
     for message in messages {
-        if let Some(fields) = message.as_object_mut() {
+        let Some(fields) = message.as_object_mut() else {
+            continue;
+        };
+        if !keep_thinking_blocks {
             fields.remove("thinking_blocks");
+            fields.remove("server_tool_blocks");
+            fields.remove("citations");
+        }
+        if !keep_thought_signatures {
+            fields.remove("thought_signatures");
+        }
+    }
+}
+
+/// Remove `cache_control` and `is_error` markers from a chat body bound for a provider whose
+/// transform does not consume them ([`Provider::accepts_cache_control_for`],
+/// [`Provider::accepts_tool_result_error`]).
+///
+/// `cache_control` is asked for `model`, because one provider instance can serve both a
+/// cache-capable and a non-capable model family (Vertex AI's Claude and Gemini routes).
+///
+/// Only typed markers are removed: they are serialized unconditionally from the request
+/// types, while a caller's raw `extra_body` is merged after this runs and keeps whatever
+/// it carries.
+#[cfg(any(feature = "native-http", feature = "wasm-http"))]
+fn strip_unaccepted_cache_markers(prov: &dyn Provider, model: &str, body: &mut serde_json::Value) {
+    let cache_control = prov.accepts_cache_control_for(model);
+    let tool_result_error = prov.accepts_tool_result_error();
+    if cache_control && tool_result_error {
+        return;
+    }
+    let Some(fields) = body.as_object_mut() else {
+        return;
+    };
+    if !cache_control && let Some(tools) = fields.get_mut("tools").and_then(serde_json::Value::as_array_mut) {
+        for tool in tools {
+            if let Some(tool) = tool.as_object_mut() {
+                tool.remove("cache_control");
+            }
+        }
+    }
+    let Some(messages) = fields.get_mut("messages").and_then(serde_json::Value::as_array_mut) else {
+        return;
+    };
+    for message in messages {
+        let Some(fields) = message.as_object_mut() else {
+            continue;
+        };
+        if !cache_control {
+            fields.remove("cache_control");
+            if let Some(content) = fields.get_mut("content") {
+                strip_cache_control_from_parts(content);
+            }
+        }
+        if !tool_result_error {
+            fields.remove("is_error");
+        }
+    }
+}
+
+/// Remove `cache_control` from every object in a message `content` array.
+#[cfg(any(feature = "native-http", feature = "wasm-http"))]
+fn strip_cache_control_from_parts(content: &mut serde_json::Value) {
+    let Some(parts) = content.as_array_mut() else {
+        return;
+    };
+    for part in parts {
+        if let Some(part) = part.as_object_mut() {
+            part.remove("cache_control");
         }
     }
 }
@@ -502,12 +685,47 @@ fn json_value_type_name(value: &serde_json::Value) -> &'static str {
     }
 }
 
+/// Placeholder provider name used by the default [`LlmClient`] method bodies.
+///
+/// The trait has no provider accessor, so a default body cannot name the
+/// provider it was called on.
+const UNSUPPORTED_ENDPOINT_PROVIDER: &str = "unknown";
+
+/// The future a default [`LlmClient`] method returns for an endpoint its
+/// implementor does not support.
+fn unsupported_endpoint<T: 'static>(endpoint: &'static str) -> BoxFuture<'static, Result<T>> {
+    Box::pin(async move {
+        Err(LiterLlmError::EndpointNotSupported {
+            endpoint: endpoint.into(),
+            provider: UNSUPPORTED_ENDPOINT_PROVIDER.into(),
+        })
+    })
+}
+
+/// The future a default `*_with` method returns when the caller sets options
+/// the implementor has no way to apply.
+fn unsupported_options<T: 'static>(method: &'static str) -> BoxFuture<'static, Result<T>> {
+    Box::pin(async move {
+        Err(LiterLlmError::BadRequest {
+            message: format!(
+                "{method} cannot apply per-request options on this client; call the plain method or override {method}"
+            ),
+            status: 400,
+            upstream: None,
+        })
+    })
+}
+
 /// Core LLM client trait.
 ///
 /// Provides unified access to LLM and multimodal APIs across 174 providers.
 /// Requests are routed to the correct provider based on the model name prefix
 /// (e.g. `anthropic/claude-3-5-sonnet` routes to Anthropic) or via explicit
 /// `base_url` override.
+///
+/// Only `chat`, `chat_stream` and `embed` are required. Every other endpoint
+/// defaults to [`LiterLlmError::EndpointNotSupported`]; override the ones an
+/// implementor supports.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(alef, alef(skip))]
 pub trait LlmClient: Send + Sync {
@@ -554,6 +772,65 @@ pub trait LlmClient: Send + Sync {
     /// Returns `LiterLlmError::Http` for network errors.
     fn embed(&self, req: EmbeddingRequest) -> BoxFuture<'_, Result<EmbeddingResponse>>;
 
+    /// Send a chat completion request with options for this call.
+    ///
+    /// [`DefaultClient`] and [`ManagedClient`](crate::ManagedClient) apply the
+    /// options: a timeout, extra headers, a retry budget and an idempotency
+    /// key. The default body cannot reach an implementor's HTTP layer, so it
+    /// delegates to [`chat`](Self::chat) when `options` is empty or carries only
+    /// an idempotency key (which [`IdempotencyLayer`](crate::tower::IdempotencyLayer)
+    /// still honours) and rejects any other option rather than dropping it; a
+    /// wrapping client implements this method to honour them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`chat`](Self::chat).
+    /// Returns [`LiterLlmError::InvalidHeader`] if a per-call header is invalid
+    /// or tries to set an authentication header.
+    fn chat_with(
+        &self,
+        req: ChatCompletionRequest,
+        options: CallOptions,
+    ) -> BoxFuture<'_, Result<ChatCompletionResponse>> {
+        if options.is_empty() || options.is_idempotency_key_only() {
+            return self.chat(req);
+        }
+        unsupported_options("chat_with")
+    }
+
+    /// Send a streaming chat completion request with options for this call.
+    ///
+    /// A per-call timeout limits the gap between chunks, not the whole stream.
+    /// See [`chat_with`](Self::chat_with) for what the default body does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`chat_stream`](Self::chat_stream).
+    fn chat_stream_with(
+        &self,
+        req: ChatCompletionRequest,
+        options: CallOptions,
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ChatCompletionChunk>>>> {
+        if options.is_empty() || options.is_idempotency_key_only() {
+            return self.chat_stream(req);
+        }
+        unsupported_options("chat_stream_with")
+    }
+
+    /// Send an embedding request with options for this call.
+    ///
+    /// See [`chat_with`](Self::chat_with) for what the default body does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`embed`](Self::embed).
+    fn embed_with(&self, req: EmbeddingRequest, options: CallOptions) -> BoxFuture<'_, Result<EmbeddingResponse>> {
+        if options.is_empty() || options.is_idempotency_key_only() {
+            return self.embed(req);
+        }
+        unsupported_options("embed_with")
+    }
+
     /// List available models.
     ///
     /// Queries the provider's model list endpoint.
@@ -562,7 +839,9 @@ pub trait LlmClient: Send + Sync {
     ///
     /// Returns `LiterLlmError::Http` for network errors.
     /// Returns `LiterLlmError::Authentication` if the API key lacks list permissions.
-    fn list_models(&self) -> BoxFuture<'_, Result<ModelsListResponse>>;
+    fn list_models(&self) -> BoxFuture<'_, Result<ModelsListResponse>> {
+        unsupported_endpoint("list_models")
+    }
 
     /// Generate an image.
     ///
@@ -573,7 +852,9 @@ pub trait LlmClient: Send + Sync {
     /// Returns `LiterLlmError::BadRequest` if the prompt is empty.
     /// Returns `LiterLlmError::Http` for network errors.
     /// Returns `LiterLlmError::ProviderError` if the prompt violates content policy.
-    fn image_generate(&self, req: CreateImageRequest) -> BoxFuture<'_, Result<ImagesResponse>>;
+    fn image_generate(&self, _req: CreateImageRequest) -> BoxFuture<'_, Result<ImagesResponse>> {
+        unsupported_endpoint("image_generate")
+    }
 
     /// Generate speech audio from text.
     ///
@@ -584,7 +865,9 @@ pub trait LlmClient: Send + Sync {
     ///
     /// Returns `LiterLlmError::BadRequest` if text is empty.
     /// Returns `LiterLlmError::Http` for network errors.
-    fn speech(&self, req: CreateSpeechRequest) -> BoxFuture<'_, Result<bytes::Bytes>>;
+    fn speech(&self, _req: CreateSpeechRequest) -> BoxFuture<'_, Result<bytes::Bytes>> {
+        unsupported_endpoint("speech")
+    }
 
     /// Transcribe audio to text.
     ///
@@ -594,7 +877,9 @@ pub trait LlmClient: Send + Sync {
     ///
     /// Returns `LiterLlmError::BadRequest` if the audio file is missing.
     /// Returns `LiterLlmError::Http` for network errors.
-    fn transcribe(&self, req: CreateTranscriptionRequest) -> BoxFuture<'_, Result<TranscriptionResponse>>;
+    fn transcribe(&self, _req: CreateTranscriptionRequest) -> BoxFuture<'_, Result<TranscriptionResponse>> {
+        unsupported_endpoint("transcribe")
+    }
 
     /// Check content against moderation policies.
     ///
@@ -604,7 +889,9 @@ pub trait LlmClient: Send + Sync {
     ///
     /// Returns `LiterLlmError::BadRequest` if input is empty.
     /// Returns `LiterLlmError::Http` for network errors.
-    fn moderate(&self, req: ModerationRequest) -> BoxFuture<'_, Result<ModerationResponse>>;
+    fn moderate(&self, _req: ModerationRequest) -> BoxFuture<'_, Result<ModerationResponse>> {
+        unsupported_endpoint("moderate")
+    }
 
     /// Rerank documents by relevance to a query.
     ///
@@ -614,7 +901,9 @@ pub trait LlmClient: Send + Sync {
     ///
     /// Returns `LiterLlmError::BadRequest` if query or documents are empty.
     /// Returns `LiterLlmError::Http` for network errors.
-    fn rerank(&self, req: RerankRequest) -> BoxFuture<'_, Result<RerankResponse>>;
+    fn rerank(&self, _req: RerankRequest) -> BoxFuture<'_, Result<RerankResponse>> {
+        unsupported_endpoint("rerank")
+    }
 
     /// Perform a web/document search.
     ///
@@ -624,7 +913,9 @@ pub trait LlmClient: Send + Sync {
     ///
     /// Returns `LiterLlmError::BadRequest` if the query is empty.
     /// Returns `LiterLlmError::Http` for network errors.
-    fn search(&self, req: SearchRequest) -> BoxFuture<'_, Result<SearchResponse>>;
+    fn search(&self, _req: SearchRequest) -> BoxFuture<'_, Result<SearchResponse>> {
+        unsupported_endpoint("search")
+    }
 
     /// Extract text from a document via OCR.
     ///
@@ -634,10 +925,16 @@ pub trait LlmClient: Send + Sync {
     ///
     /// Returns `LiterLlmError::BadRequest` if the document is missing.
     /// Returns `LiterLlmError::Http` for network errors.
-    fn ocr(&self, req: OcrRequest) -> BoxFuture<'_, Result<OcrResponse>>;
+    fn ocr(&self, _req: OcrRequest) -> BoxFuture<'_, Result<OcrResponse>> {
+        unsupported_endpoint("ocr")
+    }
 }
 
 /// Core LLM client trait (WASM variant — no `Send + Sync` because JS is single-threaded).
+///
+/// Only `chat`, `chat_stream` and `embed` are required. Every other endpoint
+/// defaults to [`LiterLlmError::EndpointNotSupported`]; override the ones an
+/// implementor supports.
 #[cfg(target_arch = "wasm32")]
 #[cfg_attr(alef, alef(skip))]
 pub trait LlmClient {
@@ -653,29 +950,178 @@ pub trait LlmClient {
     /// Send an embedding request.
     fn embed(&self, req: EmbeddingRequest) -> BoxFuture<'_, Result<EmbeddingResponse>>;
 
+    /// Send a chat completion request with options for this call.
+    ///
+    /// The default body delegates to [`chat`](Self::chat) when `options` is empty or
+    /// carries only an idempotency key, and rejects any other option rather than
+    /// dropping it.
+    fn chat_with(
+        &self,
+        req: ChatCompletionRequest,
+        options: CallOptions,
+    ) -> BoxFuture<'_, Result<ChatCompletionResponse>> {
+        if options.is_empty() || options.is_idempotency_key_only() {
+            return self.chat(req);
+        }
+        unsupported_options("chat_with")
+    }
+
+    /// Send a streaming chat completion request with options for this call.
+    fn chat_stream_with(
+        &self,
+        req: ChatCompletionRequest,
+        options: CallOptions,
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ChatCompletionChunk>>>> {
+        if options.is_empty() || options.is_idempotency_key_only() {
+            return self.chat_stream(req);
+        }
+        unsupported_options("chat_stream_with")
+    }
+
+    /// Send an embedding request with options for this call.
+    fn embed_with(&self, req: EmbeddingRequest, options: CallOptions) -> BoxFuture<'_, Result<EmbeddingResponse>> {
+        if options.is_empty() || options.is_idempotency_key_only() {
+            return self.embed(req);
+        }
+        unsupported_options("embed_with")
+    }
+
     /// List available models.
-    fn list_models(&self) -> BoxFuture<'_, Result<ModelsListResponse>>;
+    fn list_models(&self) -> BoxFuture<'_, Result<ModelsListResponse>> {
+        unsupported_endpoint("list_models")
+    }
 
     /// Generate an image.
-    fn image_generate(&self, req: CreateImageRequest) -> BoxFuture<'_, Result<ImagesResponse>>;
+    fn image_generate(&self, _req: CreateImageRequest) -> BoxFuture<'_, Result<ImagesResponse>> {
+        unsupported_endpoint("image_generate")
+    }
 
     /// Generate speech audio from text.
-    fn speech(&self, req: CreateSpeechRequest) -> BoxFuture<'_, Result<bytes::Bytes>>;
+    fn speech(&self, _req: CreateSpeechRequest) -> BoxFuture<'_, Result<bytes::Bytes>> {
+        unsupported_endpoint("speech")
+    }
 
     /// Transcribe audio to text.
-    fn transcribe(&self, req: CreateTranscriptionRequest) -> BoxFuture<'_, Result<TranscriptionResponse>>;
+    fn transcribe(&self, _req: CreateTranscriptionRequest) -> BoxFuture<'_, Result<TranscriptionResponse>> {
+        unsupported_endpoint("transcribe")
+    }
 
     /// Check content against moderation policies.
-    fn moderate(&self, req: ModerationRequest) -> BoxFuture<'_, Result<ModerationResponse>>;
+    fn moderate(&self, _req: ModerationRequest) -> BoxFuture<'_, Result<ModerationResponse>> {
+        unsupported_endpoint("moderate")
+    }
 
     /// Rerank documents by relevance to a query.
-    fn rerank(&self, req: RerankRequest) -> BoxFuture<'_, Result<RerankResponse>>;
+    fn rerank(&self, _req: RerankRequest) -> BoxFuture<'_, Result<RerankResponse>> {
+        unsupported_endpoint("rerank")
+    }
 
     /// Perform a web/document search.
-    fn search(&self, req: SearchRequest) -> BoxFuture<'_, Result<SearchResponse>>;
+    fn search(&self, _req: SearchRequest) -> BoxFuture<'_, Result<SearchResponse>> {
+        unsupported_endpoint("search")
+    }
 
     /// Extract text from a document via OCR.
-    fn ocr(&self, req: OcrRequest) -> BoxFuture<'_, Result<OcrResponse>>;
+    fn ocr(&self, _req: OcrRequest) -> BoxFuture<'_, Result<OcrResponse>> {
+        unsupported_endpoint("ocr")
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod default_llm_client_trait_tests {
+    use super::*;
+
+    /// An implementation that provides only the required endpoints.
+    struct ChatOnly;
+
+    impl LlmClient for ChatOnly {
+        fn chat(&self, _req: ChatCompletionRequest) -> BoxFuture<'_, Result<ChatCompletionResponse>> {
+            Box::pin(async { unreachable!("chat is not exercised by this test") })
+        }
+
+        fn chat_stream(
+            &self,
+            _req: ChatCompletionRequest,
+        ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ChatCompletionChunk>>>> {
+            Box::pin(async { unreachable!("chat_stream is not exercised by this test") })
+        }
+
+        fn embed(&self, _req: EmbeddingRequest) -> BoxFuture<'_, Result<EmbeddingResponse>> {
+            Box::pin(async { unreachable!("embed is not exercised by this test") })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unimplemented_optional_endpoint_reports_endpoint_not_supported() {
+        let err = ChatOnly
+            .rerank(RerankRequest {
+                model: "cohere/rerank-v3.5".into(),
+                query: "what is rust?".into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("the default rerank body must reject the call");
+
+        match err {
+            LiterLlmError::EndpointNotSupported { endpoint, provider } => {
+                assert_eq!(endpoint, "rerank");
+                assert_eq!(provider, "unknown");
+            }
+            other => panic!("expected EndpointNotSupported, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_with_methods_apply_options_or_delegate() {
+        struct DelegatingOnly;
+
+        impl LlmClient for DelegatingOnly {
+            fn chat(&self, _req: ChatCompletionRequest) -> BoxFuture<'_, Result<ChatCompletionResponse>> {
+                Box::pin(async {
+                    Err(LiterLlmError::NotFound {
+                        message: "chat ran".into(),
+                        upstream: None,
+                    })
+                })
+            }
+
+            fn chat_stream(
+                &self,
+                _req: ChatCompletionRequest,
+            ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ChatCompletionChunk>>>> {
+                Box::pin(async { unreachable!("chat_stream is not exercised by this test") })
+            }
+
+            fn embed(&self, _req: EmbeddingRequest) -> BoxFuture<'_, Result<EmbeddingResponse>> {
+                Box::pin(async { unreachable!("embed is not exercised by this test") })
+            }
+        }
+
+        let request = || ChatCompletionRequest {
+            model: "gpt-4o".into(),
+            ..Default::default()
+        };
+
+        let error = DelegatingOnly
+            .chat_with(request(), CallOptions::new().with_header("x-call", "1"))
+            .await
+            .expect_err("a default method cannot apply a header");
+        assert!(
+            matches!(error, LiterLlmError::BadRequest { .. }),
+            "an option the client cannot apply must be rejected, not dropped: {error:?}"
+        );
+
+        for options in [CallOptions::new(), CallOptions::new().with_idempotency_key("req-1")] {
+            let error = DelegatingOnly
+                .chat_with(request(), options)
+                .await
+                .expect_err("the default method delegates to chat");
+            assert!(
+                matches!(error, LiterLlmError::NotFound { .. }),
+                "empty and key-only options must delegate to chat: {error:?}"
+            );
+        }
+    }
 }
 
 /// Extension of [`LlmClient`] that returns raw request/response data
@@ -730,6 +1176,14 @@ pub trait LlmClientRaw: LlmClient {
 }
 
 /// File management operations (upload, list, retrieve, delete).
+///
+/// # Provider support: OpenAI-compatible Files API
+///
+/// Requests carry OpenAI's multipart `purpose` field and expect OpenAI's file shape. A
+/// provider whose native API has no such route (Anthropic, Bedrock, Vertex AI, Google AI
+/// Studio, Cohere, Ollama) lists it in [`Provider::unrouted_endpoints`], and without a
+/// `base_url` every call here returns [`LiterLlmError::EndpointNotSupported`] before a request
+/// is built.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(alef, alef(skip))]
 pub trait FileClient: Send + Sync {
@@ -770,6 +1224,13 @@ pub trait FileClient {
 }
 
 /// Batch processing operations (create, list, retrieve, cancel).
+///
+/// # Provider support: OpenAI-compatible batch API
+///
+/// Requests carry OpenAI's batch body and expect OpenAI's batch shape. A provider whose
+/// native API has no such route (Anthropic, Bedrock, Vertex AI, Google AI Studio, Cohere,
+/// Ollama) lists it in [`Provider::unrouted_endpoints`], and without a `base_url` every call
+/// here returns [`LiterLlmError::EndpointNotSupported`] before a request is built.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(alef, alef(skip))]
 pub trait BatchClient: Send + Sync {
@@ -818,9 +1279,13 @@ pub trait BatchClient {
 ///
 /// Consequently:
 ///
+/// - Providers whose native API has no Responses route (Anthropic, Bedrock, Vertex AI, Google
+///   AI Studio, Cohere, Ollama) list it in [`Provider::unrouted_endpoints`], so without a
+///   `base_url` every call here returns [`LiterLlmError::EndpointNotSupported`] before a
+///   request is built.
 /// - No provider overrides [`Provider::responses_path`], and no entry in
-///   `schemas/providers.json` declares a `responses` endpoint — provider Responses
-///   support is not modeled anywhere in the registry.
+///   `schemas/providers.json` declares a `responses` route: the registry models only the
+///   refusal above, never Responses support.
 /// - Requests stay pinned to the provider the client was constructed with. A
 ///   `provider/model` prefix in [`CreateResponseRequest::model`] is neither stripped
 ///   nor used for routing; it travels to the wire intact.
@@ -926,9 +1391,10 @@ pub trait ResponseClient {
 #[derive(Clone)]
 pub struct DefaultClient {
     config: ClientConfig,
-    http: reqwest::Client,
-    /// Client for streaming calls: no whole-request deadline, `timeout` limits the gap between reads.
-    http_stream: reqwest::Client,
+    /// Carries unary calls; the crate's reqwest client unless the caller supplied a transport.
+    http: Arc<dyn http::transport::HttpTransport>,
+    /// Carries streaming calls: no whole-request deadline, `timeout` limits the gap between reads.
+    http_stream: Arc<dyn http::transport::HttpTransport>,
     /// Provider resolved at construction; shared via Arc so streaming closures
     /// can capture an owned reference without requiring `unsafe`.
     provider: Arc<dyn Provider>,
@@ -945,6 +1411,9 @@ pub struct DefaultClient {
     /// prefix, on a client whose hint named Ollama. `None` for every other client.
     prefixed_model_provider: Option<Arc<dyn Provider>>,
     /// The networks this client never connects to, from `config.blocked_networks`.
+    ///
+    /// Enforced by the DNS resolver of the client this crate builds, so `config` cannot also
+    /// name a caller-supplied transport: such a pair is refused at construction.
     network_rule: Option<Arc<provider::NetworkRule>>,
     /// Tower middleware stack installed by [`create_client_from_json`](crate::create_client_from_json).
     ///
@@ -969,6 +1438,7 @@ fn network_rule_from(config: &ClientConfig) -> Result<Option<Arc<provider::Netwo
         return Err(LiterLlmError::BadRequest {
             message: "blocked_networks needs the native HTTP client; this build cannot check DNS answers".into(),
             status: 400,
+            upstream: None,
         });
     }
     Ok(Some(Arc::new(rule)))
@@ -994,13 +1464,29 @@ impl DefaultClient {
 
     /// The options for a request that goes to `provider`. The provider is the one that
     /// serves the model, which can differ from `self.provider`.
-    fn response_read_options(&self, provider: &dyn Provider) -> http::request::ResponseReadOptions<'_> {
+    fn response_read_options<'a>(&'a self, provider: &'a dyn Provider) -> http::request::ResponseReadOptions<'a> {
+        self.response_read_options_with(provider, &CallOptions::new(), &[])
+    }
+
+    /// The options for one call: the client defaults, overridden by `options`
+    /// where it sets a value, with `request_headers` sent only on this call.
+    fn response_read_options_with<'a>(
+        &'a self,
+        provider: &'a dyn Provider,
+        options: &CallOptions,
+        request_headers: &'a [(String, String)],
+    ) -> http::request::ResponseReadOptions<'a> {
         http::request::ResponseReadOptions {
-            max_retries: self.config.max_retries,
+            max_retries: options.max_retries().unwrap_or(self.config.max_retries),
             max_response_bytes: self.config.max_response_bytes,
-            timeout: Some(self.config.timeout),
+            timeout: Some(options.timeout().unwrap_or(self.config.timeout)),
             invalid_key_as_400: provider.reports_invalid_key_as_400(),
             network_rule: self.network_rule.as_deref(),
+            outbound_policy: self.config.outbound_policy.as_deref(),
+            retry_policy: self.config.retry_policy(),
+            default_headers: self.config.headers(),
+            request_headers,
+            provider: Some(provider.name()),
         }
     }
 
@@ -1037,51 +1523,78 @@ impl DefaultClient {
     /// or, on `wasm32`, if `blocked_networks` is not empty.
     /// Returns `LiterLlmError::Http` if the underlying HTTP client cannot be constructed.
     pub fn new(config: ClientConfig, model_hint: Option<&str>) -> Result<Self> {
-        Self::new_inner(
-            config,
-            model_hint,
-            None,
-            #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
-            DnsLookup::default(),
-        )
+        #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
+        {
+            Self::new_with_lookup(config, model_hint, DnsLookup::default())
+        }
+        #[cfg(not(all(feature = "native-http", not(target_arch = "wasm32"))))]
+        {
+            Self::new_with_lookup(config, model_hint)
+        }
     }
 
     /// Construct with a transport owned by the trusted embedding host.
     /// Provider selection, request transforms, authentication and stream parsing
     /// use the same path as [`Self::new`]. The host owns the supplied client's
-    /// TLS, DNS, redirects, proxy policy, timeouts and default headers; config
+    /// TLS, DNS, redirects, proxy policy and default headers; config
     /// transport/default-header settings cannot modify an already built client.
     /// This seam also permits controlled HTTPS protocol integration fixtures
     /// without changing provider URLs or disabling TLS validation.
     ///
+    /// Equivalent to setting [`ClientConfigBuilder::http_client`] and calling
+    /// [`Self::new`]; the one client carries both single-reply calls and streams.
+    ///
     /// # Errors
     /// Returns the same configuration/provider/authentication errors as `new`.
-    pub fn with_http_client(config: ClientConfig, model_hint: Option<&str>, http: reqwest::Client) -> Result<Self> {
-        Self::new_inner(
-            config,
-            model_hint,
-            Some(http),
-            #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
-            DnsLookup::default(),
-        )
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(alef, alef(skip))]
+    pub fn with_http_client(config: ClientConfig, model_hint: Option<&str>, client: reqwest::Client) -> Result<Self> {
+        let mut config = config;
+        config.http_transport = Some(Arc::new(http::transport::ReqwestTransport::new(client)));
+        config.http_stream_transport = None;
+        Self::new(config, model_hint)
+    }
+
+    /// Build a client whose provider is `adapter`.
+    ///
+    /// Every request goes to the adapter, whatever its model, including a model with another
+    /// provider's `provider/` prefix. The adapter's own `name/` prefix is stripped from the
+    /// model and `config.base_url`, when set, moves the adapter to that host without changing
+    /// its request or reply handling. No provider is detected and no environment variable is
+    /// read for an API key: the key is `config.api_key`, or what
+    /// `ClientConfig::credential_provider` resolves.
+    ///
+    /// This is [`DefaultClient::new`] with `config.provider_adapter` set and no `model_hint`.
+    /// The same adapter on a `ClientConfig` reaches a
+    /// [`ManagedClient`](crate::client::managed::ManagedClient), which applies its middleware
+    /// stack around it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`DefaultClient::new`].
+    #[cfg_attr(alef, alef(skip))]
+    pub fn with_provider(config: ClientConfig, adapter: Arc<dyn ProviderAdapter>) -> Result<Self> {
+        let mut config = config;
+        config.set_provider_adapter(adapter);
+        Self::new(config, None)
     }
 
     /// [`DefaultClient::new`] with `lookup` in place of the system DNS lookup.
-    #[cfg(all(test, feature = "native-http", not(target_arch = "wasm32")))]
-    pub(crate) fn new_with_lookup(config: ClientConfig, model_hint: Option<&str>, lookup: DnsLookup) -> Result<Self> {
-        Self::new_inner(config, model_hint, None, lookup)
-    }
-
     /// Where the client has no Rust resolver, the function takes no `lookup`.
-    fn new_inner(
+    pub(crate) fn new_with_lookup(
         config: ClientConfig,
         model_hint: Option<&str>,
-        supplied_http: Option<reqwest::Client>,
         #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))] lookup: DnsLookup,
     ) -> Result<Self> {
         config::validate_response_limit(config.max_response_bytes)?;
         config::validate_connect_timeout(config.connect_timeout)?;
         let network_rule = network_rule_from(&config)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut config = config;
+        // ~keep Install the chain before the provider is built: `BedrockProvider` rejects a
+        // ~keep missing static key at validation, and the chain is the credential source then.
+        #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+        install_bedrock_credential_chain(&mut config, model_hint);
         let BuiltProvider {
             provider,
             hint_pins_provider,
@@ -1092,8 +1605,6 @@ impl DefaultClient {
         let _ = environment_keys;
         let prefixed_model_provider = prefixed_model_provider(&config, model_hint);
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut config = config;
         #[cfg(not(target_arch = "wasm32"))]
         if config.load_env
             && environment_keys
@@ -1108,6 +1619,7 @@ impl DefaultClient {
                     return Err(LiterLlmError::Authentication {
                         message: format!("no API key provided and environment variable {env_var_name} is not set"),
                         status: 401,
+                        upstream: None,
                     });
                 }
             }
@@ -1138,12 +1650,12 @@ impl DefaultClient {
             header_map.insert(name, val);
         }
 
-        // ~keep Two clients share one config: `timeout` is a whole-request deadline for calls that
-        // ~keep return one reply, and a limit on the gap between reads for streams. A whole-request
-        // ~keep deadline would end a healthy stream whose total time passes it.
-        let build_http = |stream: bool| -> Result<reqwest::Client> {
-            #[cfg(feature = "native-http")]
-            crate::ensure_crypto_provider();
+        #[cfg(feature = "native-http")]
+        crate::ensure_crypto_provider();
+        // ~keep Two clients share one config. The per-attempt timeout is applied above the transport
+        // ~keep (`http::deadline`): it bounds one attempt for calls that return one reply and the gap
+        // ~keep between reads for streams, so a per-request option can override it on either.
+        let build_http = |_stream: bool| -> Result<reqwest::Client> {
             let builder = reqwest::Client::builder().default_headers(header_map.clone());
             #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
             let builder = crate::provider::configure_rule_client_builder(
@@ -1151,27 +1663,41 @@ impl DefaultClient {
                 config.transport.dns_cache_ttl,
                 network_rule.clone(),
                 lookup.clone(),
+                config.outbound_policy.clone(),
             );
             #[cfg(not(target_arch = "wasm32"))]
             let builder = builder.connect_timeout(config.connect_timeout);
             #[cfg(not(target_arch = "wasm32"))]
-            let builder = if stream {
-                builder.read_timeout(config.timeout)
-            } else {
-                builder.timeout(config.timeout)
-            };
-            // ~keep The wasm32 client has no builder timeout: `http::deadline` applies `timeout` per call.
-            #[cfg(target_arch = "wasm32")]
-            let _ = stream;
-            #[cfg(not(target_arch = "wasm32"))]
             let builder = config.transport.apply_to_builder(builder);
             builder.build().map_err(LiterLlmError::from)
         };
-        // ~keep A host-supplied client owns its own timeouts, TLS and redirect policy, so it
-        // ~keep serves both single-reply calls and streams unchanged.
-        let (http, http_stream) = match supplied_http {
-            Some(http) => (http.clone(), http),
-            None => (build_http(false)?, build_http(true)?),
+        // ~keep A supplied transport replaces the built client. A supplied unary transport carries
+        // ~keep streams too unless a stream transport of its own is given, so one call can replace
+        // ~keep the pair.
+        let unary_transport = config.http_transport.clone();
+        let stream_transport = config.http_stream_transport.clone();
+        // ~keep The built client enforces `blocked_networks` for a hostname in its DNS resolver,
+        // ~keep which a supplied transport has no way to consult; refusing the pair keeps the rule
+        // ~keep binding instead of silently dropping it.
+        if network_rule.is_some() && (unary_transport.is_some() || stream_transport.is_some()) {
+            return Err(LiterLlmError::BadRequest {
+                message: "blocked_networks cannot be enforced through a caller-supplied HTTP transport: \
+                          the crate checks DNS answers only for the client it builds"
+                    .into(),
+                status: 400,
+                upstream: None,
+            });
+        }
+        let http: Arc<dyn http::transport::HttpTransport> = match unary_transport.clone() {
+            Some(transport) => transport,
+            None => Arc::new(http::transport::ReqwestTransport::new(build_http(false)?)),
+        };
+        let http_stream: Arc<dyn http::transport::HttpTransport> = match stream_transport {
+            Some(transport) => transport,
+            None => match unary_transport {
+                Some(transport) => transport,
+                None => Arc::new(http::transport::ReqwestTransport::new(build_http(true)?)),
+            },
         };
 
         let cached_auth_header = provider_auth_header(provider.as_ref(), config.api_key.expose_secret());
@@ -1201,6 +1727,11 @@ impl DefaultClient {
     /// construction-time default, the detected provider is returned.  Otherwise
     /// the construction-time provider is reused (zero allocation).
     fn resolve_provider_for_model(&self, model: &str) -> Result<Arc<dyn Provider>> {
+        // ~keep An adapter is the client's provider: it serves every model, a `provider/` prefix
+        // ~keep included, so nothing is detected or rerouted.
+        if self.config.provider_adapter().is_some() {
+            return Ok(Arc::clone(&self.provider));
+        }
         if let Some(base_url) = self.config.effective_base_url() {
             // ~keep The `ollama/` prefix names a wire format, not a host, so it wins over a base_url
             // override: the override then becomes the Ollama server address. Without an override the
@@ -1230,6 +1761,13 @@ impl DefaultClient {
         if self.hint_pins_provider && !model.contains('/') {
             return Ok(Arc::clone(&self.provider));
         }
+        // ~keep The client's own registry outranks the provider that the model name alone selects:
+        // ~keep this is how one client points a prefix at its own endpoint.
+        if let Some(registry) = self.config.provider_registry()
+            && let Some(claimed) = registry.detect(model)
+        {
+            return Ok(Arc::from(claimed));
+        }
         // ~keep Keep the construction-time provider when it already matches the model.
         if self.provider.matches_model(model) {
             return Ok(Arc::clone(&self.provider));
@@ -1237,7 +1775,8 @@ impl DefaultClient {
         if model.starts_with("bedrock/") {
             return Ok(build_bedrock_provider(&self.config));
         }
-        if let Some(detected) = provider::route_model(model)? {
+        let registry = self.config.provider_registry().map(|registry| registry.as_ref());
+        if let Some(detected) = provider::route_model_with(registry, model)? {
             return Ok(Arc::from(detected));
         }
         Ok(Arc::clone(&self.provider))
@@ -1247,12 +1786,28 @@ impl DefaultClient {
     ///
     /// For endpoints that always use the construction-time provider (the Responses API),
     /// so a model for another provider is not sent to that provider's endpoint.
-    /// Does nothing when a `base_url` is set.
+    /// Does nothing when a `base_url` or a provider adapter is set.
     fn refuse_unrouted_model(&self, model: &str) -> Result<()> {
-        if self.config.effective_base_url().is_none() {
-            provider::route_model(model)?;
+        // ~keep An adapter serves every model, and a `base_url` names the host of a registry
+        // ~keep provider's route, so neither case has a model to refuse.
+        if self.config.effective_base_url().is_none() && self.config.provider_adapter().is_none() {
+            let registry = self.config.provider_registry().map(|registry| registry.as_ref());
+            provider::route_model_with(registry, model)?;
         }
         Ok(())
+    }
+
+    /// Refuse an endpoint the construction-time provider has no route for.
+    ///
+    /// The files, batch and responses calls send OpenAI's path and body to that provider, so
+    /// a provider whose native API has no such route is refused before the URL is built. A
+    /// `base_url` lifts the refusal, as it does for the registry providers: it names the host
+    /// of those routes, which an OpenAI-compatible gateway there may serve.
+    fn refuse_unrouted_endpoint(&self, endpoint: provider::Endpoint) -> Result<()> {
+        if self.config.effective_base_url().is_some() {
+            return Ok(());
+        }
+        provider::refuse_unrouted_endpoint(self.provider.as_ref(), endpoint)
     }
 
     /// Compute the auth header for a given provider (potentially different from
@@ -1261,8 +1816,8 @@ impl DefaultClient {
         &self,
         prov: &dyn Provider,
     ) -> Result<(Option<(String, String)>, Option<Credential>)> {
-        if let Some(ref cp) = self.config.credential_provider {
-            let credential = cp.resolve().await?;
+        if let Some(cp) = self.credential_provider_for(prov) {
+            let credential = cp.resolve_for(self.credential_context()).await?;
             let header = match &credential {
                 Credential::BearerToken(token) if token.expose_secret().is_empty() => None,
                 Credential::BearerToken(token) => {
@@ -1275,6 +1830,32 @@ impl DefaultClient {
             // ~keep Auth headers must be recomputed after per-request provider resolution.
             Ok((provider_auth_header(prov, self.config.api_key.expose_secret()), None))
         }
+    }
+
+    /// The context a credential provider uses to keep its fetch on this client's
+    /// networks, proxy route and outbound policy.
+    fn credential_context(&self) -> CredentialContext<'_> {
+        CredentialContext {
+            blocked_networks: self.network_rule.as_ref(),
+            proxies_disabled: self.config.transport.disable_proxies,
+            outbound_policy: self.config.outbound_policy.as_ref(),
+        }
+    }
+
+    /// The credential provider for a request to `prov`.
+    ///
+    /// An explicit `credential_provider` applies client-wide. The chain installed
+    /// automatically for a Bedrock client is only for Bedrock requests, so a
+    /// `provider/model` request to another provider keeps the static `api_key`
+    /// instead of resolving (or failing on) the AWS chain.
+    fn credential_provider_for(&self, prov: &dyn Provider) -> Option<&Arc<dyn CredentialProvider>> {
+        if let Some(provider) = &self.config.credential_provider {
+            return Some(provider);
+        }
+        if prov.name() == "bedrock" {
+            return self.config.automatic_credential_provider.as_ref();
+        }
+        None
     }
 
     /// Build the combined header list for a request using a specific provider.
@@ -1298,7 +1879,10 @@ impl DefaultClient {
                 .iter()
                 .map(|&(name, value)| (name.to_owned(), value.to_owned())),
         );
-        headers.extend(prov.dynamic_headers(body_json));
+        headers.extend(merge_beta_headers(
+            self.config.headers(),
+            prov.dynamic_headers(body_json),
+        ));
         Ok(headers)
     }
 
@@ -1374,6 +1958,7 @@ impl DefaultClient {
             return Err(LiterLlmError::BadRequest {
                 message: "model must not be empty".into(),
                 status: 400,
+                upstream: None,
             });
         }
 
@@ -1397,17 +1982,28 @@ impl DefaultClient {
             if matches!(prov.name(), "openai" | "azure")
                 && obj.get("max_completion_tokens").is_none()
                 && obj.get("max_tokens").is_some()
-                && model_uses_max_completion_tokens(&bare_model)
+                && model_uses_max_completion_tokens(prov.as_ref(), &bare_model, self.config.reasoning)
                 && let Some(max_tokens) = obj.remove("max_tokens")
             {
                 obj.insert("max_completion_tokens".into(), max_tokens);
             }
         }
-        strip_unaccepted_thinking_blocks(prov.as_ref(), &mut body);
+        strip_unaccepted_message_fields(prov.as_ref(), &mut body);
+        strip_unaccepted_cache_markers(prov.as_ref(), &bare_model, &mut body);
+        // ~keep Adaptation runs before the transform: the transform moves the schema to its own
+        // ~keep wire field (`input_schema`, `toolSpec.inputSchema.json`, `functionDeclarations`),
+        // ~keep after which the OpenAI-shaped tools are gone. `extra_body` is merged later, so a
+        // ~keep schema it carries is sent as written.
+        if endpoint == provider::Endpoint::Chat
+            && self.config.adapt_tool_schemas
+            && let Some(policy) = prov.tool_schema_policy(&bare_model)
+        {
+            provider::tool_schema::adapt_request_tools(&mut body, policy)?;
+        }
         if endpoint == provider::Endpoint::Embedding {
             prov.transform_embedding_request(&mut body)?;
         } else {
-            prov.transform_request(&mut body)?;
+            prov.transform_request_with_reasoning(&mut body, self.config.reasoning)?;
         }
         endpoint_step(prov.as_ref(), &mut body)?;
         // ~keep Whether the provider's wire format carries `stream` at all is the provider's
@@ -1419,7 +2015,7 @@ impl DefaultClient {
         let provider_wire_carries_stream = body.get("stream").is_some();
         merge_extra_body(&mut body);
         // ~keep `extra_body` can carry `messages` of its own, merged after the transform.
-        strip_unaccepted_thinking_blocks(prov.as_ref(), &mut body);
+        strip_unaccepted_message_fields(prov.as_ref(), &mut body);
         // ~keep extra_body must never override `stream`: the transport path
         // (post_json_raw vs post_stream) is chosen by the calling method, not the
         // body, so a mismatched wire flag would desync request from response parsing.
@@ -1448,8 +2044,8 @@ impl DefaultClient {
     /// [`CredentialProvider`] is configured, it is called to obtain a fresh
     /// credential which overrides the cached header.
     async fn resolve_auth_header(&self) -> Result<(Option<(String, String)>, Option<Credential>)> {
-        if let Some(ref cp) = self.config.credential_provider {
-            let credential = cp.resolve().await?;
+        if let Some(cp) = self.credential_provider_for(self.provider.as_ref()) {
+            let credential = cp.resolve_for(self.credential_context()).await?;
             let header = match &credential {
                 Credential::BearerToken(token) => {
                     Some(("Authorization".to_owned(), format!("Bearer {}", token.expose_secret())))
@@ -1482,7 +2078,10 @@ impl DefaultClient {
             .provider
             .signing_headers_with_credential(method, url, body_bytes, credential)?;
         headers.extend(self.cached_extra_headers.iter().cloned());
-        headers.extend(self.provider.dynamic_headers(body_json));
+        headers.extend(merge_beta_headers(
+            self.config.headers(),
+            self.provider.dynamic_headers(body_json),
+        ));
         Ok(headers)
     }
 
@@ -1493,6 +2092,7 @@ impl DefaultClient {
         &self,
         model: &str,
         prepared: PreparedRequest,
+        options: &CallOptions,
     ) -> Result<BoxStream<'static, Result<ChatCompletionChunk>>> {
         // ~keep Streaming endpoints can differ from non-streaming provider URLs.
         let bare_model = prepared.provider.strip_model_prefix(model);
@@ -1512,6 +2112,7 @@ impl DefaultClient {
             &prepared.body_bytes,
         )?;
         let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        let request_headers = options.wire_headers();
         let auth = auth_header.as_ref().map(str_pair);
         let require_terminal = requires_terminal_chat_chunk(prepared.provider.as_ref());
         let provider_name = prepared.provider.name().to_owned();
@@ -1534,14 +2135,23 @@ impl DefaultClient {
                     model: model.to_owned(),
                     ..Default::default()
                 });
-                let protocol = provider.chat_stream_protocol();
+                // ~keep Vertex serves Claude models through the Anthropic transform, so the
+                // ~keep stream follows Anthropic's terminal event rather than Gemini's.
+                let protocol = if provider.stream_is_anthropic(model) {
+                    http::chat_streaming::ChatStreamProtocol::Anthropic
+                } else {
+                    provider.chat_stream_protocol()
+                };
+                // ~keep Only providers whose stream carries a required final event name themselves
+                // ~keep in the cut-stream error; others keep the generic reader text.
+                let stream_label = require_terminal.then(|| prepared.provider.name().to_owned());
                 let parse_event = move |data: &str| parse_chat_stream_event(provider.as_ref(), &state, data);
                 // ~keep Fork: SSE chat streams judge terminal evidence on the raw payload with the
                 // ~keep selected provider's protocol (`http::chat_streaming`).
                 if matches!(framing, http::streaming::Framing::Sse) {
                     let _ = end_check;
                     http::chat_streaming::post_chat_stream(
-                        &self.http_stream,
+                        self.http_stream.as_ref(),
                         http::request::StreamingPost {
                             url: &url,
                             auth_header: auth,
@@ -1549,15 +2159,15 @@ impl DefaultClient {
                             body: prepared.body_bytes,
                         },
                         protocol,
-                        prepared.provider.name().to_owned(),
+                        stream_label,
                         parse_event,
-                        self.response_read_options(prepared.provider.as_ref()),
+                        self.response_read_options_with(prepared.provider.as_ref(), options, &request_headers),
                     )
                     .await
                     .map_err(|e| prepared.provider.transform_error(e))?
                 } else {
                     http::streaming::post_stream_framed(
-                        &self.http_stream,
+                        self.http_stream.as_ref(),
                         http::request::StreamingPost {
                             url: &url,
                             auth_header: auth,
@@ -1566,28 +2176,32 @@ impl DefaultClient {
                         },
                         parse_event,
                         end_check,
-                        self.response_read_options(prepared.provider.as_ref()),
+                        self.response_read_options_with(prepared.provider.as_ref(), options, &request_headers),
                         framing,
                     )
                     .await
                     .map_err(|e| prepared.provider.transform_error(e))?
                 }
             }
-            provider::StreamFormat::AwsEventStream => {
-                http::eventstream::post_eventstream_bounded(
-                    &self.http_stream,
-                    http::request::StreamingPost {
-                        url: &url,
-                        auth_header: auth,
-                        extra_headers: &extra,
-                        body: prepared.body_bytes,
-                    },
-                    bedrock_stream_reader(),
-                    self.response_read_options(prepared.provider.as_ref()),
-                )
-                .await?
-            }
+            provider::StreamFormat::AwsEventStream => http::eventstream::post_eventstream_bounded(
+                self.http_stream.as_ref(),
+                http::request::StreamingPost {
+                    url: &url,
+                    auth_header: auth,
+                    extra_headers: &extra,
+                    body: prepared.body_bytes,
+                },
+                eventstream_reader(Arc::clone(&prepared.provider)),
+                self.response_read_options_with(prepared.provider.as_ref(), options, &request_headers),
+            )
+            .await
+            .map_err(|e| prepared.provider.transform_error(e))?,
         };
+        // ~keep A mid-stream error reaches the caller as a stream item, after the response was
+        // ~keep accepted, so the provider's error mapping runs on the items too, not only on the
+        // ~keep open failure above. This sits outside the match so both framings are covered, and
+        // ~keep before the terminal-chunk wrapper so only provider-produced errors are mapped.
+        let stream = MapStreamError::wrap(stream, Arc::clone(&prepared.provider));
         Ok(if require_terminal {
             RequireTerminalChunk::wrap(stream, provider_name)
         } else {
@@ -1597,7 +2211,11 @@ impl DefaultClient {
 }
 
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
-fn model_uses_max_completion_tokens(model: &str) -> bool {
+fn model_uses_max_completion_tokens(provider: &dyn Provider, model: &str, reasoning: Option<bool>) -> bool {
+    if provider.name() == "azure" {
+        // ~keep Azure decides with the per-deployment setting, the same decision its transform uses.
+        return crate::provider::azure::deployment_serves_reasoning_model(model, reasoning);
+    }
     crate::cost::model_info(model).is_some_and(|info| info.supports_reasoning == Some(true))
         || model.starts_with("gpt-5")
         || model
@@ -1686,6 +2304,22 @@ struct BuiltProvider {
 /// With a `base_url`, the client reads a key from the environment only when the hint
 /// names its provider in the `provider/model` form, see [`reads_environment_keys`].
 fn build_provider(config: &ClientConfig, model_hint: Option<&str>) -> Result<BuiltProvider> {
+    // ~keep An adapter is the client's provider: the hint names nothing to resolve. A `base_url`
+    // ~keep still moves it to another host, as it does for every provider.
+    if let Some(adapter) = config.provider_adapter() {
+        let adapter: Box<dyn Provider> = Box::new(AdapterProvider::new(Arc::clone(adapter)));
+        let provider: Arc<dyn Provider> = match config.effective_base_url() {
+            Some(base_url) => Arc::from(provider::on_base_url(adapter, base_url)),
+            None => Arc::from(adapter),
+        };
+        return Ok(BuiltProvider {
+            provider,
+            hint_pins_provider: true,
+            // ~keep The adapter names its own host, and a bearer key comes from `api_key` or a
+            // ~keep credential provider, never from a variable of a built-in provider.
+            environment_keys: false,
+        });
+    }
     let hinted = match model_hint {
         Some(hint) => match (route_hint(config, hint), config.effective_base_url()) {
             (Ok(routed), _) => routed,
@@ -1743,7 +2377,7 @@ fn route_hint(config: &ClientConfig, hint: &str) -> Result<Option<Box<dyn Provid
     if config.effective_base_url().is_some() {
         return provider::route_builtin_hint(hint);
     }
-    provider::route_hint(hint)
+    provider::route_hint_in(config.provider_registry().map(|registry| registry.as_ref()), hint)
 }
 
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
@@ -1791,7 +2425,57 @@ fn build_bedrock_provider_config(config: &ClientConfig) -> provider::bedrock::Be
         config.bedrock_secret_access_key.clone(),
         config.bedrock_session_token.clone(),
     )
-    .with_dynamic_credentials(config.credential_provider.is_some())
+    .with_dynamic_credentials(config.credential_provider.is_some() || config.automatic_credential_provider.is_some())
+}
+
+/// Install the default AWS credential chain for a Bedrock client with no static
+/// credential configured.
+///
+/// Static configuration and `AWS_BEARER_TOKEN_BEDROCK` keep their existing
+/// precedence; the chain only fills the gap when neither is present.  A client
+/// whose `base_url` is reached through a bare `bedrock` hint reads no AWS
+/// environment variable there, so it does not install the chain either. The
+/// chain is stored apart from `credential_provider`, which stays explicit and
+/// client-wide.
+#[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+fn install_bedrock_credential_chain(config: &mut ClientConfig, model_hint: Option<&str>) {
+    let Some(hint) = model_hint else {
+        return;
+    };
+    if !names_bedrock(hint) || config.credential_provider.is_some() {
+        return;
+    }
+    if config.effective_base_url().is_some() && !hint.starts_with("bedrock/") {
+        return;
+    }
+    if has_static_bedrock_credentials(config) {
+        return;
+    }
+
+    let region = config
+        .bedrock_region
+        .clone()
+        .or_else(|| nonempty_env("AWS_DEFAULT_REGION"))
+        .or_else(|| nonempty_env("AWS_REGION"))
+        .unwrap_or_else(|| "us-east-1".to_owned());
+    config.automatic_credential_provider = Some(Arc::new(crate::auth::bedrock_credentials::AwsCredentialChain::new(
+        region,
+    )));
+}
+
+#[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+fn has_static_bedrock_credentials(config: &ClientConfig) -> bool {
+    let configured = |value: &Option<String>| value.as_deref().is_some_and(|value| !value.trim().is_empty());
+    configured(&config.bedrock_access_key_id)
+        || configured(&config.bedrock_secret_access_key)
+        || nonempty_env("AWS_ACCESS_KEY_ID").is_some()
+        || nonempty_env("AWS_SECRET_ACCESS_KEY").is_some()
+        || nonempty_env("AWS_BEARER_TOKEN_BEDROCK").is_some()
+}
+
+#[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
 /// The most pages that list models follows. A provider that never ends its paging is an error.
@@ -1801,9 +2485,17 @@ const MAX_MODEL_LIST_PAGES: usize = 100;
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 impl LlmClient for DefaultClient {
     fn chat(&self, req: ChatCompletionRequest) -> BoxFuture<'_, Result<ChatCompletionResponse>> {
+        self.chat_with(req, CallOptions::new())
+    }
+
+    fn chat_with(
+        &self,
+        req: ChatCompletionRequest,
+        options: CallOptions,
+    ) -> BoxFuture<'_, Result<ChatCompletionResponse>> {
         #[cfg(all(feature = "native-http", feature = "tower"))]
         if let Some(managed) = &self.managed {
-            return managed.chat(req);
+            return managed.chat_with(req, options);
         }
         Box::pin(async move {
             // ~keep Pass stream=false so providers can transform non-streaming chat correctly.
@@ -1828,14 +2520,15 @@ impl LlmClient for DefaultClient {
             )?;
             let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
 
+            let request_headers = options.wire_headers();
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
                 prepared.body_bytes,
-                self.response_read_options(prepared.provider.as_ref()),
+                self.response_read_options_with(prepared.provider.as_ref(), &options, &request_headers),
             )
             .await
             .map_err(|e| prepared.provider.transform_error(e))?;
@@ -1850,9 +2543,17 @@ impl LlmClient for DefaultClient {
         &self,
         req: ChatCompletionRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ChatCompletionChunk>>>> {
+        self.chat_stream_with(req, CallOptions::new())
+    }
+
+    fn chat_stream_with(
+        &self,
+        req: ChatCompletionRequest,
+        options: CallOptions,
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ChatCompletionChunk>>>> {
         #[cfg(all(feature = "native-http", feature = "tower"))]
         if let Some(managed) = &self.managed {
-            return managed.chat_stream(req);
+            return managed.chat_stream_with(req, options);
         }
         Box::pin(async move {
             // ~keep Prepare first for validation/transforms, then override with provider stream URL.
@@ -1864,14 +2565,18 @@ impl LlmClient for DefaultClient {
                 Some(true),
             )?;
 
-            self.send_chat_stream(&req.model, prepared).await
+            self.send_chat_stream(&req.model, prepared, &options).await
         })
     }
 
     fn embed(&self, req: EmbeddingRequest) -> BoxFuture<'_, Result<EmbeddingResponse>> {
+        self.embed_with(req, CallOptions::new())
+    }
+
+    fn embed_with(&self, req: EmbeddingRequest, options: CallOptions) -> BoxFuture<'_, Result<EmbeddingResponse>> {
         #[cfg(all(feature = "native-http", feature = "tower"))]
         if let Some(managed) = &self.managed {
-            return managed.embed(req);
+            return managed.embed_with(req, options);
         }
         Box::pin(async move {
             // ~keep Embeddings have no stream flag; passing None prevents inserting one.
@@ -1890,14 +2595,15 @@ impl LlmClient for DefaultClient {
             )?;
             let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
 
+            let request_headers = options.wire_headers();
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
                 prepared.body_bytes,
-                self.response_read_options(prepared.provider.as_ref()),
+                self.response_read_options_with(prepared.provider.as_ref(), &options, &request_headers),
             )
             .await
             .map_err(|e| prepared.provider.transform_error(e))?;
@@ -1912,6 +2618,7 @@ impl LlmClient for DefaultClient {
                     return Err(LiterLlmError::ServerError {
                         message: "DashScope returned an incomplete embedding batch".into(),
                         status: 502,
+                        upstream: None,
                     });
                 }
             }
@@ -1935,7 +2642,7 @@ impl LlmClient for DefaultClient {
                 let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
 
                 let mut raw = http::request::get_json_raw_bounded(
-                    &self.http,
+                    self.http.as_ref(),
                     &url,
                     auth,
                     &extra,
@@ -1991,7 +2698,7 @@ impl LlmClient for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2033,7 +2740,7 @@ impl LlmClient for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             http::request::post_binary_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2073,7 +2780,7 @@ impl LlmClient for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2116,7 +2823,7 @@ impl LlmClient for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2159,7 +2866,7 @@ impl LlmClient for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2196,7 +2903,7 @@ impl LlmClient for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2232,7 +2939,7 @@ impl LlmClient for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2274,7 +2981,7 @@ impl LlmClientRaw for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2311,7 +3018,7 @@ impl LlmClientRaw for DefaultClient {
             )?;
             let raw_request = prepared.body_json.clone();
 
-            let stream = self.send_chat_stream(&req.model, prepared).await?;
+            let stream = self.send_chat_stream(&req.model, prepared, &CallOptions::new()).await?;
             Ok(RawStreamExchange { stream, raw_request })
         })
     }
@@ -2336,7 +3043,7 @@ impl LlmClientRaw for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2385,7 +3092,7 @@ impl LlmClientRaw for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2435,7 +3142,7 @@ impl LlmClientRaw for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2483,7 +3190,7 @@ impl LlmClientRaw for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2531,7 +3238,7 @@ impl LlmClientRaw for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2573,7 +3280,7 @@ impl LlmClientRaw for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2614,7 +3321,7 @@ impl LlmClientRaw for DefaultClient {
 
             let auth = auth_header.as_ref().map(str_pair);
             let mut raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &prepared.url,
                 auth,
                 &extra,
@@ -2640,6 +3347,7 @@ impl LlmClientRaw for DefaultClient {
 impl FileClient for DefaultClient {
     fn create_file(&self, req: CreateFileRequest) -> BoxFuture<'_, Result<FileObject>> {
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Files)?;
             let url = self.provider.build_url(self.provider.files_path(), "");
             let (auth_header, credential) = self.resolve_auth_header().await?;
             let auth = auth_header.as_ref().map(str_pair);
@@ -2652,24 +3360,33 @@ impl FileClient for DefaultClient {
                 .map_err(|e| LiterLlmError::BadRequest {
                     message: format!("invalid base64 file data: {e}"),
                     status: 400,
+                    upstream: None,
                 })?;
 
             let filename = req.filename.unwrap_or_else(|| "upload".to_owned());
-            let file_part = reqwest::multipart::Part::bytes(file_bytes).file_name(filename);
             let purpose_str = serde_json::to_value(&req.purpose)?
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            let form = reqwest::multipart::Form::new()
-                .part("file", file_part)
-                .text("purpose", purpose_str);
+            let parts = [
+                http::request::MultipartPart {
+                    field: "file",
+                    filename: Some(&filename),
+                    bytes: bytes::Bytes::from(file_bytes),
+                },
+                http::request::MultipartPart {
+                    field: "purpose",
+                    filename: None,
+                    bytes: bytes::Bytes::from(purpose_str),
+                },
+            ];
 
             let raw = http::request::post_multipart_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
-                form,
+                &parts,
                 self.response_read_options(self.provider.as_ref()),
             )
             .await?;
@@ -2680,6 +3397,7 @@ impl FileClient for DefaultClient {
     fn retrieve_file(&self, file_id: &str) -> BoxFuture<'_, Result<FileObject>> {
         let file_id = file_id.to_owned();
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Files)?;
             let url = format!(
                 "{}/{}",
                 self.provider.build_url(self.provider.files_path(), ""),
@@ -2691,7 +3409,7 @@ impl FileClient for DefaultClient {
             let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
 
             let raw = http::request::get_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -2705,6 +3423,7 @@ impl FileClient for DefaultClient {
     fn delete_file(&self, file_id: &str) -> BoxFuture<'_, Result<DeleteResponse>> {
         let file_id = file_id.to_owned();
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Files)?;
             let url = format!(
                 "{}/{}",
                 self.provider.build_url(self.provider.files_path(), ""),
@@ -2716,7 +3435,7 @@ impl FileClient for DefaultClient {
             let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
 
             let raw = http::request::delete_json_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -2729,6 +3448,7 @@ impl FileClient for DefaultClient {
 
     fn list_files(&self, query: Option<FileListQuery>) -> BoxFuture<'_, Result<FileListResponse>> {
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Files)?;
             let base_url = self.provider.build_url(self.provider.files_path(), "");
             let url = if let Some(ref q) = query {
                 let mut params = Vec::new();
@@ -2755,7 +3475,7 @@ impl FileClient for DefaultClient {
             let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
 
             let raw = http::request::get_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -2769,6 +3489,7 @@ impl FileClient for DefaultClient {
     fn file_content(&self, file_id: &str) -> BoxFuture<'_, Result<bytes::Bytes>> {
         let file_id = file_id.to_owned();
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Files)?;
             let url = format!(
                 "{}/{}/content",
                 self.provider.build_url(self.provider.files_path(), ""),
@@ -2780,7 +3501,7 @@ impl FileClient for DefaultClient {
             let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
 
             http::request::get_binary_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -2795,6 +3516,7 @@ impl FileClient for DefaultClient {
 impl BatchClient for DefaultClient {
     fn create_batch(&self, req: CreateBatchRequest) -> BoxFuture<'_, Result<BatchObject>> {
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Batch)?;
             let url = self.provider.build_url(self.provider.batches_path(), "");
             let body_bytes = bytes::Bytes::from(serde_json::to_vec(&req)?);
             let body_json = serde_json::to_value(&req)?;
@@ -2805,7 +3527,7 @@ impl BatchClient for DefaultClient {
             let auth = auth_header.as_ref().map(str_pair);
 
             let raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -2820,6 +3542,7 @@ impl BatchClient for DefaultClient {
     fn retrieve_batch(&self, batch_id: &str) -> BoxFuture<'_, Result<BatchObject>> {
         let batch_id = batch_id.to_owned();
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Batch)?;
             let url = format!(
                 "{}/{}",
                 self.provider.build_url(self.provider.batches_path(), ""),
@@ -2831,7 +3554,7 @@ impl BatchClient for DefaultClient {
             let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
 
             let raw = http::request::get_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -2844,6 +3567,7 @@ impl BatchClient for DefaultClient {
 
     fn list_batches(&self, query: Option<BatchListQuery>) -> BoxFuture<'_, Result<BatchListResponse>> {
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Batch)?;
             let base_url = self.provider.build_url(self.provider.batches_path(), "");
             let url = if let Some(ref q) = query {
                 let mut params = Vec::new();
@@ -2867,7 +3591,7 @@ impl BatchClient for DefaultClient {
             let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
 
             let raw = http::request::get_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -2881,6 +3605,7 @@ impl BatchClient for DefaultClient {
     fn cancel_batch(&self, batch_id: &str) -> BoxFuture<'_, Result<BatchObject>> {
         let batch_id = batch_id.to_owned();
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Batch)?;
             let url = format!(
                 "{}/{}/cancel",
                 self.provider.build_url(self.provider.batches_path(), ""),
@@ -2894,7 +3619,7 @@ impl BatchClient for DefaultClient {
             let auth = auth_header.as_ref().map(str_pair);
 
             let raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -3068,6 +3793,7 @@ fn reject_malformed_responses_url(url: &str, provider_name: &str) -> Result<()> 
 impl ResponseClient for DefaultClient {
     fn create_response(&self, req: CreateResponseRequest) -> BoxFuture<'_, Result<ResponseObject>> {
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Responses)?;
             self.refuse_unrouted_model(&req.model)?;
             let url = self.provider.build_url(self.provider.responses_path(), "");
             reject_malformed_responses_url(&url, self.provider.name())?;
@@ -3080,7 +3806,7 @@ impl ResponseClient for DefaultClient {
             let auth = auth_header.as_ref().map(str_pair);
 
             let raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -3097,6 +3823,7 @@ impl ResponseClient for DefaultClient {
         req: CreateResponseRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ResponseStreamEvent>>>> {
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Responses)?;
             self.refuse_unrouted_model(&req.model)?;
             // ~keep Force streaming on the wire regardless of what the caller (or extra_body) set.
             let url = self.provider.build_stream_url(self.provider.responses_path(), "");
@@ -3110,7 +3837,7 @@ impl ResponseClient for DefaultClient {
             let auth = auth_header.as_ref().map(str_pair);
 
             http::streaming::post_stream_bounded(
-                &self.http_stream,
+                self.http_stream.as_ref(),
                 http::request::StreamingPost {
                     url: &url,
                     auth_header: auth,
@@ -3128,6 +3855,7 @@ impl ResponseClient for DefaultClient {
     fn retrieve_response(&self, response_id: &str) -> BoxFuture<'_, Result<ResponseObject>> {
         let response_id = response_id.to_owned();
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Responses)?;
             let base_url = self.provider.build_url(self.provider.responses_path(), "");
             reject_malformed_responses_url(&base_url, self.provider.name())?;
             let url = format!("{base_url}/{response_id}");
@@ -3137,7 +3865,7 @@ impl ResponseClient for DefaultClient {
             let extra: Vec<(&str, &str)> = all_headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
 
             let raw = http::request::get_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -3151,6 +3879,7 @@ impl ResponseClient for DefaultClient {
     fn cancel_response(&self, response_id: &str) -> BoxFuture<'_, Result<ResponseObject>> {
         let response_id = response_id.to_owned();
         Box::pin(async move {
+            self.refuse_unrouted_endpoint(provider::Endpoint::Responses)?;
             let base_url = self.provider.build_url(self.provider.responses_path(), "");
             reject_malformed_responses_url(&base_url, self.provider.name())?;
             let url = format!("{base_url}/{response_id}/cancel");
@@ -3162,7 +3891,7 @@ impl ResponseClient for DefaultClient {
             let auth = auth_header.as_ref().map(str_pair);
 
             let raw = http::request::post_json_raw_bounded(
-                &self.http,
+                self.http.as_ref(),
                 &url,
                 auth,
                 &extra,
@@ -3175,8 +3904,20 @@ impl ResponseClient for DefaultClient {
     }
 }
 
+#[cfg(all(test, any(feature = "native-http", feature = "wasm-http")))]
+mod anthropic_beta_tests;
+
 #[cfg(all(test, feature = "native-http", not(target_arch = "wasm32")))]
 mod per_client_rule_tests;
+
+#[cfg(all(test, feature = "native-http", not(target_arch = "wasm32")))]
+mod per_client_policy_tests;
+
+#[cfg(all(test, feature = "native-http", not(target_arch = "wasm32")))]
+mod transport_tests;
+
+#[cfg(all(test, feature = "native-http", feature = "tower", not(target_arch = "wasm32")))]
+mod composed_stack_tests;
 
 #[cfg(all(test, any(feature = "native-http", feature = "wasm-http")))]
 mod stream_termination_tests {
@@ -4012,6 +4753,177 @@ mod build_provider_tests {
         }
     }
 
+    fn weather_tool(cache_control: Option<crate::types::CacheControl>) -> crate::types::ChatCompletionTool {
+        crate::types::ChatCompletionTool {
+            tool_type: crate::types::ToolType::Function,
+            function: crate::types::FunctionDefinition {
+                name: "get_weather".into(),
+                description: Some("Get weather".into()),
+                parameters: Some(serde_json::json!({"type": "object", "properties": {}})),
+                strict: None,
+            },
+            cache_control,
+        }
+    }
+
+    #[test]
+    fn typed_cache_control_matches_the_extra_body_workaround_on_anthropic() {
+        use crate::types::{CacheControl, Message, SystemMessage, UserContent, UserMessage};
+
+        let model = "claude-3-5-sonnet-20241022";
+        let typed = ChatCompletionRequest {
+            model: model.into(),
+            messages: vec![
+                Message::System(SystemMessage {
+                    content: "Cached instructions".into(),
+                    name: None,
+                    cache_control: Some(CacheControl::ephemeral()),
+                }),
+                Message::User(UserMessage {
+                    content: UserContent::Text("Hi".into()),
+                    name: None,
+                }),
+            ],
+            tools: Some(vec![weather_tool(Some(CacheControl::ephemeral()))]),
+            ..Default::default()
+        };
+        // The pre-#547 workaround: hand the provider the raw Anthropic-shaped blocks.
+        let workaround = ChatCompletionRequest {
+            model: model.into(),
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("Hi".into()),
+                name: None,
+            })],
+            extra_body: Some(serde_json::json!({
+                "system": [{
+                    "type": "text",
+                    "text": "Cached instructions",
+                    "cache_control": {"type": "ephemeral"}
+                }],
+                "tools": [{
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "input_schema": {"type": "object", "properties": {}},
+                    "cache_control": {"type": "ephemeral"}
+                }],
+            })),
+            ..Default::default()
+        };
+
+        let typed_body = prepare_chat_body(&typed);
+        assert_eq!(typed_body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(typed_body["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(typed_body, prepare_chat_body(&workaround));
+    }
+
+    #[test]
+    fn typed_tool_result_error_reaches_anthropic_as_is_error() {
+        use crate::types::{Message, ToolMessage, UserContent};
+
+        let body = prepare_chat_body(&ChatCompletionRequest {
+            model: "claude-3-5-sonnet-20241022".into(),
+            messages: vec![Message::Tool(ToolMessage {
+                content: UserContent::Text("boom".into()),
+                tool_call_id: "call_1".into(),
+                name: None,
+                is_error: Some(true),
+            })],
+            ..Default::default()
+        });
+
+        assert_eq!(body["messages"][0]["content"][0]["type"], "tool_result");
+        assert_eq!(body["messages"][0]["content"][0]["is_error"], true);
+    }
+
+    #[test]
+    fn typed_cache_markers_never_reach_a_provider_without_prompt_caching() {
+        use crate::types::{CacheControl, ContentPart, Message, SystemMessage, ToolMessage, UserContent, UserMessage};
+
+        let body = prepare_chat_body(&ChatCompletionRequest {
+            model: "gpt-4o-mini".into(),
+            messages: vec![
+                Message::System(SystemMessage {
+                    content: "sys".into(),
+                    name: None,
+                    cache_control: Some(CacheControl::ephemeral()),
+                }),
+                Message::User(UserMessage {
+                    content: UserContent::Parts(vec![
+                        ContentPart::text("hi").with_cache_control(CacheControl::ephemeral()),
+                    ]),
+                    name: None,
+                }),
+                Message::Tool(ToolMessage {
+                    content: UserContent::Text("out".into()),
+                    tool_call_id: "call_1".into(),
+                    name: None,
+                    is_error: Some(true),
+                }),
+            ],
+            tools: Some(vec![weather_tool(Some(CacheControl::ephemeral()))]),
+            ..Default::default()
+        });
+
+        assert!(body["messages"][0].get("cache_control").is_none(), "{body}");
+        assert!(
+            body["messages"][1]["content"][0].get("cache_control").is_none(),
+            "{body}"
+        );
+        assert!(body["messages"][2].get("is_error").is_none(), "{body}");
+        assert!(body["tools"][0].get("cache_control").is_none(), "{body}");
+    }
+
+    /// Vertex serves Claude and Gemini from one provider instance; only the Claude transform
+    /// (the Anthropic one) reads typed cache markers.
+    #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
+    #[test]
+    #[serial_test::serial]
+    fn vertex_claude_keeps_typed_cache_markers_and_gemini_drops_them() {
+        use crate::types::{CacheControl, ContentPart, Message, SystemMessage, ToolMessage, UserContent, UserMessage};
+
+        let request = |model: &str| ChatCompletionRequest {
+            model: model.into(),
+            messages: vec![
+                Message::System(SystemMessage {
+                    content: "sys".into(),
+                    name: None,
+                    cache_control: Some(CacheControl::ephemeral()),
+                }),
+                Message::User(UserMessage {
+                    content: UserContent::Parts(vec![
+                        ContentPart::text("hi").with_cache_control(CacheControl::ephemeral()),
+                    ]),
+                    name: None,
+                }),
+                Message::Tool(ToolMessage {
+                    content: UserContent::Text("out".into()),
+                    tool_call_id: "call_1".into(),
+                    name: None,
+                    is_error: Some(true),
+                }),
+            ],
+            tools: Some(vec![weather_tool(Some(CacheControl::ephemeral()))]),
+            ..Default::default()
+        };
+
+        let _guard = VertexProjectGuard::set();
+        let claude = prepare_chat_body(&request("vertex_ai/claude-3-5-sonnet@20240620"));
+        assert_eq!(claude["system"][0]["cache_control"]["type"], "ephemeral", "{claude}");
+        assert_eq!(claude["tools"][0]["cache_control"]["type"], "ephemeral", "{claude}");
+        let tool_result = claude["messages"]
+            .as_array()
+            .expect("messages array")
+            .iter()
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .find(|block| block["type"] == "tool_result")
+            .expect("a tool_result block");
+        assert_eq!(tool_result["is_error"], true, "{claude}");
+
+        let gemini = prepare_chat_body(&request("vertex_ai/gemini-2.5-flash"));
+        assert!(!gemini.to_string().contains("cache_control"), "{gemini}");
+        assert!(!gemini.to_string().contains("is_error"), "{gemini}");
+    }
+
     fn base_response_request() -> CreateResponseRequest {
         CreateResponseRequest {
             model: "gpt-5".into(),
@@ -4238,6 +5150,260 @@ mod build_provider_tests {
         }
     }
 
+    #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+    struct BedrockEnvGuard(Vec<(&'static str, Option<String>)>);
+
+    #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+    impl BedrockEnvGuard {
+        fn clear() -> Self {
+            const KEYS: &[&str] = &[
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SESSION_TOKEN",
+                "AWS_CREDENTIAL_EXPIRATION",
+                "AWS_BEARER_TOKEN_BEDROCK",
+                "AWS_PROFILE",
+                "AWS_DEFAULT_PROFILE",
+                "AWS_CONFIG_FILE",
+                "AWS_SHARED_CREDENTIALS_FILE",
+                "AWS_ROLE_ARN",
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                "AWS_ROLE_SESSION_NAME",
+                "AWS_ROLE_DURATION_SECONDS",
+                "AWS_REGION",
+                "AWS_DEFAULT_REGION",
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+                "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+                "AWS_EC2_METADATA_DISABLED",
+            ];
+            let saved = KEYS.iter().map(|key| (*key, std::env::var(key).ok())).collect();
+            for key in KEYS {
+                unsafe {
+                    std::env::remove_var(key);
+                }
+            }
+            Self(saved)
+        }
+
+        fn set(&self, key: &str, value: &str) {
+            unsafe {
+                std::env::set_var(key, value);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+    impl Drop for BedrockEnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+    fn bedrock_config() -> ClientConfig {
+        ClientConfigBuilder::new("").load_env(false).build()
+    }
+
+    /// A Bedrock client with no static key installs the default AWS credential
+    /// chain, so a workload on AWS authenticates with its platform identity.
+    #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+    #[test]
+    #[serial_test::serial(bedrock_env)]
+    fn bedrock_auto_installs_credential_chain_without_static_keys() {
+        let _env = BedrockEnvGuard::clear();
+        let config = bedrock_config();
+        assert!(
+            config.credential_provider.is_none(),
+            "the input config must have no credential_provider"
+        );
+
+        let client = DefaultClient::new(config, Some("bedrock/anthropic.claude-3-sonnet-20240229-v1:0"))
+            .expect("DefaultClient::new must accept a Bedrock client without static keys");
+
+        assert!(
+            client.config.automatic_credential_provider.is_some(),
+            "a Bedrock client with no static key must install the AWS credential chain"
+        );
+        assert!(
+            client.config.credential_provider.is_none(),
+            "the automatic chain must not become the client-wide credential_provider"
+        );
+    }
+
+    #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+    #[test]
+    #[serial_test::serial(bedrock_env)]
+    fn bedrock_explicit_keys_skip_the_credential_chain() {
+        let _env = BedrockEnvGuard::clear();
+        let config = ClientConfigBuilder::new("")
+            .load_env(false)
+            .bedrock_credentials("AKIATEST", "test-secret", None)
+            .build();
+
+        let client = DefaultClient::new(config, Some("bedrock/anthropic.claude-3-sonnet-20240229-v1:0"))
+            .expect("DefaultClient::new should succeed");
+
+        assert!(
+            client.config.credential_provider.is_none() && client.config.automatic_credential_provider.is_none(),
+            "explicit Bedrock keys must keep their existing signing path"
+        );
+    }
+
+    #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+    #[test]
+    #[serial_test::serial(bedrock_env)]
+    fn bedrock_environment_keys_and_bearer_tokens_skip_the_credential_chain() {
+        let env = BedrockEnvGuard::clear();
+        env.set("AWS_ACCESS_KEY_ID", "AKIAFROMENV");
+        env.set("AWS_SECRET_ACCESS_KEY", "env-secret");
+        let client = DefaultClient::new(
+            bedrock_config(),
+            Some("bedrock/anthropic.claude-3-sonnet-20240229-v1:0"),
+        )
+        .expect("DefaultClient::new should succeed with environment keys");
+        assert!(
+            client.config.automatic_credential_provider.is_none(),
+            "environment keys must keep their existing signing path"
+        );
+
+        unsafe {
+            std::env::remove_var("AWS_ACCESS_KEY_ID");
+            std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+        }
+        env.set("AWS_BEARER_TOKEN_BEDROCK", "ABSKtest");
+        let client = DefaultClient::new(
+            bedrock_config(),
+            Some("bedrock/anthropic.claude-3-sonnet-20240229-v1:0"),
+        )
+        .expect("DefaultClient::new should succeed with a Bedrock API key");
+        assert!(
+            client.config.automatic_credential_provider.is_none(),
+            "a Bedrock API key must keep precedence over the credential chain"
+        );
+    }
+
+    /// The chain installed automatically for a Bedrock client supplies the SigV4
+    /// credential for a Bedrock request.
+    #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    #[serial_test::serial(bedrock_env)]
+    async fn bedrock_request_uses_the_automatically_installed_chain() {
+        let env = BedrockEnvGuard::clear();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let config_file = directory.path().join("config");
+        let credentials_file = directory.path().join("credentials");
+        std::fs::write(&config_file, "[default]\n").expect("write config");
+        std::fs::write(
+            &credentials_file,
+            "[default]\naws_access_key_id = AKIACHAIN\naws_secret_access_key = chain-secret\n",
+        )
+        .expect("write credentials");
+        env.set("AWS_CONFIG_FILE", config_file.to_str().expect("utf-8 path"));
+        env.set(
+            "AWS_SHARED_CREDENTIALS_FILE",
+            credentials_file.to_str().expect("utf-8 path"),
+        );
+        env.set("AWS_EC2_METADATA_DISABLED", "true");
+
+        let client = DefaultClient::new(
+            bedrock_config(),
+            Some("bedrock/anthropic.claude-3-sonnet-20240229-v1:0"),
+        )
+        .expect("default Bedrock client");
+
+        let (header, credential) = client
+            .resolve_auth_header_for_provider(client.provider.as_ref())
+            .await
+            .expect("the chain resolves the shared profile");
+
+        assert!(
+            header.is_none(),
+            "AWS credentials sign the request instead of adding a bearer header"
+        );
+        match credential {
+            Some(Credential::AwsCredentials {
+                access_key_id,
+                secret_access_key,
+                ..
+            }) => {
+                assert_eq!(access_key_id.expose_secret(), "AKIACHAIN");
+                assert_eq!(secret_access_key.expose_secret(), "chain-secret");
+            }
+            other => panic!("expected AWS credentials, got {other:?}"),
+        }
+    }
+
+    /// A `provider/model` request to another provider on a Bedrock client keeps the
+    /// static `api_key`; the automatic chain belongs to Bedrock requests only.
+    #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    #[serial_test::serial(bedrock_env)]
+    async fn openai_request_on_a_bedrock_client_uses_the_api_key() {
+        let _env = BedrockEnvGuard::clear();
+        let config = ClientConfigBuilder::new("sk-test").load_env(false).build();
+        let client = DefaultClient::new(config, Some("bedrock/anthropic.claude-3-sonnet-20240229-v1:0"))
+            .expect("default Bedrock client");
+        let provider = client
+            .resolve_provider_for_model("openai/gpt-4o-mini")
+            .expect("an openai model routes to OpenAI");
+
+        let (header, credential) = client
+            .resolve_auth_header_for_provider(provider.as_ref())
+            .await
+            .expect("a non-Bedrock request needs no AWS credential");
+
+        assert_eq!(
+            header,
+            Some(("Authorization".to_owned(), "Bearer sk-test".to_owned())),
+            "an openai model keeps the static api_key"
+        );
+        assert!(credential.is_none(), "the AWS chain is not resolved for OpenAI");
+    }
+
+    /// A failure to resolve the automatic chain does not reach a non-Bedrock request.
+    #[cfg(all(feature = "bedrock-credentials", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    #[serial_test::serial(bedrock_env)]
+    async fn automatic_chain_failure_does_not_fail_a_non_bedrock_request() {
+        let env = BedrockEnvGuard::clear();
+        // ~keep No source can answer: no environment keys, no profile, no IMDS.
+        let absent = std::env::temp_dir().join("liter-llm-absent-client-aws-profile");
+        env.set("AWS_CONFIG_FILE", absent.to_str().expect("utf-8 path"));
+        env.set("AWS_SHARED_CREDENTIALS_FILE", absent.to_str().expect("utf-8 path"));
+        env.set("AWS_EC2_METADATA_DISABLED", "true");
+
+        let client = DefaultClient::new(
+            bedrock_config(),
+            Some("bedrock/anthropic.claude-3-sonnet-20240229-v1:0"),
+        )
+        .expect("default Bedrock client");
+
+        assert!(
+            client
+                .resolve_auth_header_for_provider(client.provider.as_ref())
+                .await
+                .is_err(),
+            "the automatic chain has no credential source here"
+        );
+
+        let provider = client
+            .resolve_provider_for_model("openai/gpt-4o-mini")
+            .expect("an openai model routes to OpenAI");
+        assert!(
+            client.resolve_auth_header_for_provider(provider.as_ref()).await.is_ok(),
+            "a non-Bedrock request must not resolve the automatic chain"
+        );
+    }
+
     #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
     fn vertex_client() -> DefaultClient {
         DefaultClient::new(
@@ -4441,6 +5607,113 @@ mod build_provider_tests {
         );
     }
 
+    fn thought_signature_turn_request(model: &str) -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            model: model.into(),
+            messages: vec![
+                crate::types::Message::User(crate::types::UserMessage {
+                    content: crate::types::UserContent::Text("What is the weather?".into()),
+                    name: None,
+                }),
+                crate::types::Message::Assistant(crate::types::AssistantMessage {
+                    tool_calls: Some(vec![crate::types::ToolCall {
+                        id: "call_get_weather_0".into(),
+                        call_type: crate::types::ToolType::Function,
+                        function: crate::types::FunctionCall {
+                            name: "get_weather".into(),
+                            arguments: "{}".into(),
+                        },
+                    }]),
+                    thought_signatures: Some(vec!["sig".into()]),
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn thought_signatures_never_reach_a_provider_other_than_gemini() {
+        for model in [
+            "gpt-4o-mini",
+            "mistral/mistral-large-latest",
+            "groq/llama-3.3-70b-versatile",
+        ] {
+            let body = prepare_chat_body(&thought_signature_turn_request(model));
+            assert!(
+                body["messages"][1].get("thought_signatures").is_none(),
+                "{model}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn thought_signatures_reach_gemini_on_the_function_call_part() {
+        let body = prepare_chat_body(&thought_signature_turn_request("gemini/gemini-3-pro-preview"));
+        let part = &body["contents"][1]["parts"][0];
+        assert_eq!(part["functionCall"]["name"], "get_weather");
+        assert_eq!(part["thoughtSignature"], "sig");
+        assert!(body.get("messages").is_none(), "Gemini body was: {body}");
+    }
+
+    fn hosted_tool_turn_request(model: &str) -> ChatCompletionRequest {
+        let block = serde_json::json!({
+            "type": "server_tool_use",
+            "id": "srvtoolu_01",
+            "name": "web_search",
+            "input": {"query": "rust"}
+        });
+        ChatCompletionRequest {
+            model: model.into(),
+            messages: vec![
+                crate::types::Message::User(crate::types::UserMessage {
+                    content: crate::types::UserContent::Text("Hi".into()),
+                    name: None,
+                }),
+                crate::types::Message::Assistant(crate::types::AssistantMessage {
+                    content: Some(crate::types::AssistantContent::Text("Hello".into())),
+                    server_tool_blocks: Some(vec![crate::types::ServerToolBlock {
+                        block: Some(block.to_string()),
+                        index: Some(0),
+                        ..Default::default()
+                    }]),
+                    citations: Some(vec![crate::types::CitationEntry {
+                        citation: Some(serde_json::json!({"type": "web_search_result_location"}).to_string()),
+                        text_offset: Some(0),
+                    }]),
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hosted_tool_blocks_never_reach_a_provider_other_than_anthropic() {
+        for model in [
+            "gpt-4o-mini",
+            "mistral/mistral-large-latest",
+            "groq/llama-3.3-70b-versatile",
+        ] {
+            let body = prepare_chat_body(&hosted_tool_turn_request(model));
+            let message = &body["messages"][1];
+            assert!(message.get("server_tool_blocks").is_none(), "{model}: {body}");
+            assert!(message.get("citations").is_none(), "{model}: {body}");
+        }
+    }
+
+    #[test]
+    fn hosted_tool_blocks_reach_anthropic_verbatim() {
+        let body = prepare_chat_body(&hosted_tool_turn_request("claude-haiku-5-5"));
+        assert_eq!(
+            body["messages"][1]["content"],
+            serde_json::json!([
+                {"type": "server_tool_use", "id": "srvtoolu_01", "name": "web_search", "input": {"query": "rust"}},
+                {"type": "text", "text": "Hello", "citations": [{"type": "web_search_result_location"}]}
+            ])
+        );
+    }
+
     #[test]
     fn anthropic_client_request_with_reasoning_effort_none_disables_thinking() {
         let model = "claude-sonnet-4-20250514";
@@ -4464,7 +5737,7 @@ mod build_provider_tests {
 
     #[cfg(feature = "bedrock")]
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(bedrock_env)]
     fn bedrock_client_request_with_reasoning_effort_none_disables_thinking() {
         let model = "bedrock/anthropic.claude-sonnet-4-20250514-v1:0";
         // Explicit credentials: building a Bedrock client without them reads the environment and
@@ -4489,6 +5762,64 @@ mod build_provider_tests {
             prepared.body_json["additionalModelRequestFields"]["thinking"],
             serde_json::json!({"type": "disabled"})
         );
+    }
+
+    #[cfg(feature = "bedrock")]
+    #[test]
+    #[serial_test::serial(bedrock_env)]
+    fn bedrock_chat_request_carries_extra_body_to_the_wire() {
+        let model = "bedrock/anthropic.claude-sonnet-4-20250514-v1:0";
+        let config = ClientConfigBuilder::new("test-key")
+            .bedrock_credentials("test-access-key", "test-secret-key", None)
+            .build();
+        let client = DefaultClient::new(config, Some(model)).expect("client construction should succeed");
+        let req = ChatCompletionRequest {
+            model: model.into(),
+            messages: vec![crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserContent::Text("Hi".into()),
+                name: None,
+            })],
+            max_tokens: Some(100),
+            reasoning_effort: Some(crate::types::ReasoningEffort::Low),
+            extra_body: Some(serde_json::json!({
+                "top_k": 5,
+                "inferenceConfig": {"topK": 7},
+                "additionalModelRequestFields": {"top_k": 9}
+            })),
+            ..Default::default()
+        };
+
+        let prepared = client
+            .prepare_request(
+                &req,
+                |p| p.chat_completions_path(),
+                &req.model,
+                provider::Endpoint::Chat,
+                Some(false),
+            )
+            .expect("prepare_request should not fail");
+
+        assert_eq!(
+            prepared.body_json["top_k"], 5,
+            "an arbitrary extra_body key reaches the root"
+        );
+        assert!(
+            prepared.body_json.get("extra_body").is_none(),
+            "the client merges extra_body into the root and removes the wrapper"
+        );
+        assert_eq!(
+            prepared.body_json["inferenceConfig"]["maxTokens"], 100,
+            "the generated inferenceConfig survives the caller's object"
+        );
+        assert_eq!(prepared.body_json["inferenceConfig"]["topK"], 7);
+        assert_eq!(
+            prepared.body_json["additionalModelRequestFields"]["thinking"]["budget_tokens"], 1024,
+            "the generated additionalModelRequestFields survives the caller's object"
+        );
+        assert_eq!(prepared.body_json["additionalModelRequestFields"]["top_k"], 9);
+
+        let sent: serde_json::Value = serde_json::from_slice(&prepared.body_bytes).expect("body bytes are JSON");
+        assert_eq!(sent, prepared.body_json, "the signed bytes carry the merged body");
     }
 
     #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
@@ -4621,6 +5952,127 @@ mod build_provider_tests {
         assert!(prepared.body_json.get("max_tokens").is_none());
     }
 
+    /// Build an Azure client for `model` against a fixed resource URL. The deployment name
+    /// is whatever the caller passes as `model`, without the `azure/` prefix.
+    fn azure_client(model: &str, reasoning: Option<bool>) -> DefaultClient {
+        let mut builder = ClientConfigBuilder::new("test-key").base_url("https://resourceA.openai.azure.com");
+        if let Some(reasoning) = reasoning {
+            builder = builder.reasoning(reasoning);
+        }
+        let hint = format!("azure/{model}");
+        DefaultClient::new(builder.build(), Some(&hint)).expect("client construction should succeed")
+    }
+
+    fn prepared_azure_body(client: &DefaultClient, deployment: &str) -> serde_json::Value {
+        let req = ChatCompletionRequest {
+            model: format!("azure/{deployment}"),
+            messages: vec![],
+            temperature: Some(0.2),
+            top_p: Some(0.9),
+            max_tokens: Some(512),
+            ..Default::default()
+        };
+        client
+            .prepare_request(
+                &req,
+                |provider| provider.chat_completions_path(),
+                &req.model,
+                provider::Endpoint::Chat,
+                Some(false),
+            )
+            .expect("prepare_request should not fail")
+            .body_json
+    }
+
+    #[test]
+    fn azure_reasoning_override_strips_sampling_params_for_any_deployment_name() {
+        let client = azure_client("chat-prod", Some(true));
+        let body = prepared_azure_body(&client, "chat-prod");
+
+        assert!(
+            body.get("temperature").is_none(),
+            "temperature must be stripped when the deployment is marked reasoning, body = {body}"
+        );
+        assert!(body.get("top_p").is_none(), "top_p must be stripped, body = {body}");
+        assert_eq!(
+            body["max_completion_tokens"], 512,
+            "the marked deployment must also use max_completion_tokens"
+        );
+        assert!(
+            body.get("max_tokens").is_none(),
+            "max_tokens must be rewritten, body = {body}"
+        );
+    }
+
+    #[test]
+    fn azure_gpt5_deployment_gets_rewrite_and_stripping() {
+        let client = azure_client("gpt-5-mini", None);
+        let body = prepared_azure_body(&client, "gpt-5-mini");
+
+        assert_eq!(
+            body["max_completion_tokens"], 512,
+            "a gpt-5 deployment must use max_completion_tokens, body = {body}"
+        );
+        assert!(
+            body.get("max_tokens").is_none(),
+            "max_tokens must be rewritten, body = {body}"
+        );
+        assert!(
+            body.get("temperature").is_none(),
+            "temperature must be stripped for gpt-5, body = {body}"
+        );
+        assert!(
+            body.get("top_p").is_none(),
+            "top_p must be stripped for gpt-5, body = {body}"
+        );
+    }
+
+    #[test]
+    fn azure_o_series_deployment_names_keep_default_behaviour() {
+        for deployment in ["o1-preview", "o3-mini", "o4-mini"] {
+            let client = azure_client(deployment, None);
+            let body = prepared_azure_body(&client, deployment);
+
+            assert!(
+                body.get("temperature").is_none(),
+                "temperature must be stripped for {deployment}, body = {body}"
+            );
+            assert!(
+                body.get("top_p").is_none(),
+                "top_p must be stripped for {deployment}, body = {body}"
+            );
+            assert_eq!(
+                body["max_completion_tokens"], 512,
+                "{deployment} must use max_completion_tokens, body = {body}"
+            );
+            assert!(
+                body.get("max_tokens").is_none(),
+                "max_tokens must be rewritten for {deployment}, body = {body}"
+            );
+        }
+    }
+
+    /// A deployment name the earlier heuristic matched loosely (`o` + digit) keeps the
+    /// `max_completion_tokens` rewrite, so the family check cannot narrow it.
+    #[test]
+    fn azure_loose_o_series_deployment_name_keeps_the_rewrite() {
+        let client = azure_client("o3prod", None);
+        let body = prepared_azure_body(&client, "o3prod");
+
+        assert_eq!(
+            body["max_completion_tokens"], 512,
+            "o3prod must keep the max_completion_tokens rewrite, body = {body}"
+        );
+        assert!(
+            body.get("max_tokens").is_none(),
+            "max_tokens must be rewritten for o3prod, body = {body}"
+        );
+        assert!(
+            body.get("temperature").is_none(),
+            "temperature must be stripped for o3prod, body = {body}"
+        );
+    }
+
     #[test]
     fn custom_openai_compatible_endpoint_keeps_max_tokens() {
         let config = ClientConfigBuilder::new("test-key")
@@ -4657,6 +6109,29 @@ mod build_provider_tests {
     fn anthropic_final_stream_usage_is_cumulative() {
         let provider = crate::provider::anthropic::AnthropicProvider::new();
         let cumulative = std::sync::Mutex::new(ChatStreamState::default());
+        let start = r#"{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":200}}}"#;
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#;
+
+        parse_chat_stream_event(&provider, &cumulative, start).expect("start event");
+        let final_chunk = parse_chat_stream_event(&provider, &cumulative, delta)
+            .expect("delta event")
+            .expect("final chunk");
+        let usage = final_chunk.usage.expect("final cumulative usage");
+        assert_eq!(usage.prompt_tokens, 310);
+        assert_eq!(usage.completion_tokens, 7);
+        assert_eq!(usage.total_tokens, 317);
+        let details = usage.prompt_tokens_details.expect("cache details");
+        assert_eq!(details.cached_tokens, 200);
+        assert_eq!(details.cache_creation_tokens, 100);
+    }
+
+    #[test]
+    fn vertex_claude_final_stream_usage_is_cumulative() {
+        let provider = crate::provider::vertex::VertexAiProvider::new("test-project", "us-central1");
+        let cumulative = std::sync::Mutex::new(ChatStreamState {
+            model: "vertex_ai/claude-sonnet-4-5".to_owned(),
+            ..Default::default()
+        });
         let start = r#"{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":200}}}"#;
         let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#;
 
@@ -4830,11 +6305,11 @@ mod build_provider_tests {
         );
     }
 
-    /// Revert line: remove the `renumber` call from `bedrock_stream_reader`, and the first
+    /// Revert line: remove the `renumber` call from `eventstream_reader`, and the first
     /// tool call after a text block keeps the Bedrock block number 1.
     #[test]
     fn bedrock_stream_numbers_tool_calls_after_text_from_zero() {
-        let reader = bedrock_stream_reader();
+        let reader = eventstream_reader(Arc::new(bedrock_test_provider()));
         let events = [
             (
                 "contentBlockDelta",
@@ -4880,22 +6355,30 @@ mod build_provider_tests {
         chunk.choices[0].delta.tool_calls.as_ref().expect("tool calls")[0].index
     }
 
-    /// Revert line: move the `Mutex::new` in `bedrock_stream_reader` into the returned closure, and
+    /// Revert line: move the `Mutex::new` in `eventstream_reader` into the returned closure, and
     /// the numbering restarts at every event, so the second call streams with index 0.
     #[test]
-    fn bedrock_stream_reader_keeps_the_numbering_for_the_whole_stream() {
-        let reader = bedrock_stream_reader();
+    fn eventstream_reader_keeps_the_numbering_for_the_whole_stream() {
+        let reader = eventstream_reader(Arc::new(bedrock_test_provider()));
         assert_eq!(bedrock_tool_call_index(&reader, 1), 0);
         assert_eq!(bedrock_tool_call_index(&reader, 2), 1);
         assert_eq!(bedrock_tool_call_index(&reader, 3), 2);
     }
 
     #[test]
-    fn bedrock_stream_readers_do_not_share_numbering() {
-        let first = bedrock_stream_reader();
+    fn eventstream_readers_do_not_share_numbering() {
+        let first = eventstream_reader(Arc::new(bedrock_test_provider()));
         assert_eq!(bedrock_tool_call_index(&first, 1), 0);
         assert_eq!(bedrock_tool_call_index(&first, 2), 1);
-        assert_eq!(bedrock_tool_call_index(&bedrock_stream_reader(), 1), 0);
+        assert_eq!(
+            bedrock_tool_call_index(&eventstream_reader(Arc::new(bedrock_test_provider())), 1),
+            0
+        );
+    }
+
+    /// A Bedrock provider with explicit settings, so the test reads no environment variable.
+    fn bedrock_test_provider() -> provider::bedrock::BedrockProvider {
+        provider::bedrock::BedrockProvider::from_config(Some("us-east-1".into()), None, None, None, None)
     }
 
     const GEMINI_CALL_CHUNK: &str = r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{"city":"Paris"}}}]}}]}"#;
@@ -5044,7 +6527,7 @@ mod build_provider_tests {
 
     #[cfg(feature = "bedrock")]
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(bedrock_env)]
     fn bedrock_cohere_embed_keeps_search_document_when_the_caller_sets_no_input_type() {
         let model = "bedrock/cohere.embed-english-v3";
         let client = bedrock_embed_client(model);
@@ -5066,7 +6549,7 @@ mod build_provider_tests {
 
     #[cfg(feature = "bedrock")]
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(bedrock_env)]
     fn bedrock_cohere_embed_takes_input_type_and_other_fields_from_extra_body() {
         let model = "bedrock/cohere.embed-english-v3";
         let client = bedrock_embed_client(model);
@@ -5094,7 +6577,7 @@ mod build_provider_tests {
 
     #[cfg(feature = "bedrock")]
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(bedrock_env)]
     fn bedrock_titan_embed_takes_extra_body_fields() {
         let model = "bedrock/amazon.titan-embed-text-v2:0";
         let client = bedrock_embed_client(model);
@@ -5470,6 +6953,112 @@ mod build_provider_tests {
             serde_json::json!({"model": "model", "input": "what is rust?"})
         );
     }
+
+    /// The client adapts a tool schema to the provider's dialect before the transform, leaves the
+    /// caller's typed request untouched, and sends the schema as written when the option is off.
+    #[test]
+    fn tool_schema_adaptation_reaches_the_body_and_can_be_disabled() {
+        use crate::types::{ChatCompletionTool, FunctionDefinition, ToolType};
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+        });
+        let req = ChatCompletionRequest {
+            model: "openai/gpt-4o".into(),
+            messages: vec![],
+            tools: Some(vec![ChatCompletionTool {
+                tool_type: ToolType::Function,
+                function: FunctionDefinition {
+                    name: "lookup".into(),
+                    description: None,
+                    parameters: Some(schema.clone()),
+                    strict: Some(true),
+                },
+                cache_control: None,
+            }]),
+            ..Default::default()
+        };
+        let prepare = |config: ClientConfigBuilder| {
+            let client = DefaultClient::new(config.build(), Some("openai/gpt-4o")).expect("client builds");
+            client
+                .prepare_request(
+                    &req,
+                    |p| p.chat_completions_path(),
+                    &req.model,
+                    provider::Endpoint::Chat,
+                    Some(false),
+                )
+                .expect("prepare_request should not fail")
+        };
+
+        let adapted = prepare(ClientConfigBuilder::new("test-key"));
+        let parameters = &adapted.body_json["tools"][0]["function"]["parameters"];
+        assert_eq!(parameters["additionalProperties"], false);
+        assert_eq!(parameters["required"], serde_json::json!(["city"]));
+        assert_eq!(
+            req.tools.as_ref().expect("tools")[0].function.parameters.as_ref(),
+            Some(&schema),
+            "the caller's schema is never mutated"
+        );
+
+        let unchanged = prepare(ClientConfigBuilder::new("test-key").adapt_tool_schemas(false));
+        assert_eq!(unchanged.body_json["tools"][0]["function"]["parameters"], schema);
+    }
+
+    /// A schema the provider's dialect cannot express fails while the request is prepared, so
+    /// nothing reaches the wire.
+    #[test]
+    fn an_unrepresentable_tool_schema_fails_before_the_request() {
+        use crate::types::{ChatCompletionTool, FunctionDefinition, ToolType};
+
+        let req = ChatCompletionRequest {
+            model: "gemini/gemini-2.5-flash".into(),
+            messages: vec![],
+            tools: Some(vec![ChatCompletionTool {
+                tool_type: ToolType::Function,
+                function: FunctionDefinition {
+                    name: "tree".into(),
+                    description: None,
+                    parameters: Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"node": {"$ref": "#/$defs/Node"}},
+                        "$defs": {
+                            "Node": {
+                                "type": "object",
+                                "properties": {"next": {"$ref": "#/$defs/Node"}},
+                            },
+                        },
+                    })),
+                    strict: None,
+                },
+                cache_control: None,
+            }]),
+            ..Default::default()
+        };
+        let client = DefaultClient::new(
+            ClientConfigBuilder::new("test-key").load_env(false).build(),
+            Some("gemini/gemini-2.5-flash"),
+        )
+        .expect("client builds");
+
+        let error = client
+            .prepare_request(
+                &req,
+                |p| p.chat_completions_path(),
+                &req.model,
+                provider::Endpoint::Chat,
+                Some(false),
+            )
+            .map(|_| ())
+            .expect_err("a recursive `$ref` has no Gemini `parameters` spelling");
+        let message = error.to_string();
+        assert!(message.contains("tree"), "the error names the tool: {message}");
+        assert!(
+            message.contains("$defs/Node"),
+            "the error names the reference: {message}"
+        );
+    }
 }
 
 /// Embed and rerank calls of a client that resolves the native Cohere provider.
@@ -5743,5 +7332,233 @@ mod cohere_client_tests {
         assert_cohere_rerank_body(&requests[1].0, &requests[1].1);
         assert_eq!(exchange.raw_request, requests[1].1);
         assert_cohere_rerank_reply(&exchange.data);
+    }
+}
+
+#[cfg(all(test, any(feature = "native-http", feature = "wasm-http")))]
+mod provider_registry_tests {
+    use super::*;
+    use crate::provider::{ProviderRegistry, RegisteredProvider};
+
+    /// A minimal adapter: a name, a base URL and OpenAI-shaped URLs.
+    struct StubAdapter {
+        name: &'static str,
+        base_url: &'static str,
+    }
+
+    impl ProviderAdapter for StubAdapter {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn base_url(&self) -> &str {
+            self.base_url
+        }
+
+        fn build_url(&self, endpoint_path: &str, _model: &str) -> String {
+            format!("{}{endpoint_path}", self.base_url)
+        }
+    }
+
+    fn client(registry: Arc<ProviderRegistry>) -> DefaultClient {
+        DefaultClient::new(
+            ClientConfigBuilder::new("test-key").provider_registry(registry).build(),
+            None,
+        )
+        .expect("client construction should succeed")
+    }
+
+    fn acme(name: &str, base_url: &str) -> provider::custom::CustomProviderConfig {
+        provider::custom::CustomProviderConfig::new(name, base_url).with_model_prefix("acme-")
+    }
+
+    /// Revert line: drop the client-registry lookup in `resolve_provider_for_model`, and both
+    /// clients resolve `acme-7b` to the built-in OpenAI provider.
+    #[test]
+    #[serial_test::serial(outbound_policy)]
+    fn two_clients_route_the_same_prefix_to_their_own_registries() {
+        let first = Arc::new(ProviderRegistry::new());
+        first
+            .register(acme("first", "https://first.example/v1"))
+            .expect("registration should succeed");
+        let second = Arc::new(ProviderRegistry::new());
+        second
+            .register(acme("second", "https://second.example/v1"))
+            .expect("registration should succeed");
+
+        let first = client(first);
+        let second = client(second);
+
+        let routed = first
+            .resolve_provider_for_model("acme-7b")
+            .expect("the first client routes the prefix");
+        assert_eq!(routed.name(), "first");
+        assert_eq!(routed.base_url(), "https://first.example/v1");
+
+        let routed = second
+            .resolve_provider_for_model("acme-7b")
+            .expect("the second client routes the prefix");
+        assert_eq!(routed.name(), "second");
+        assert_eq!(routed.base_url(), "https://second.example/v1");
+    }
+
+    /// Revert line: consult the client registry in every client, and a registration leaks into a
+    /// client that has no registry.
+    #[test]
+    #[serial_test::serial(outbound_policy)]
+    fn a_registration_in_one_registry_leaves_other_clients_on_the_built_in_route() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register(acme("mine", "https://mine.example/v1"))
+            .expect("registration should succeed");
+        let registered = client(Arc::clone(&registry));
+        let plain = DefaultClient::new(ClientConfigBuilder::new("test-key").build(), None)
+            .expect("client construction should succeed");
+
+        let routed = registered
+            .resolve_provider_for_model("acme-7b")
+            .expect("the registry client routes the prefix");
+        assert_eq!(routed.base_url(), "https://mine.example/v1");
+
+        let untouched = plain
+            .resolve_provider_for_model("acme-7b")
+            .expect("an unclaimed model falls back to the construction-time provider");
+        assert_eq!(untouched.name(), "openai", "a client without a registry is unaffected");
+        assert_eq!(
+            plain
+                .resolve_provider_for_model("gpt-4o")
+                .expect("built-in routing")
+                .name(),
+            "openai"
+        );
+        assert!(
+            provider::custom::detect_custom_provider("acme-7b").is_none(),
+            "the registry registration does not reach the process-wide registry"
+        );
+    }
+
+    /// Revert line: route an adapter entry only in the pinned-adapter path, and a model naming the
+    /// adapter's prefix no longer resolves to it on a client without a `provider_adapter`.
+    #[test]
+    #[serial_test::serial(outbound_policy)]
+    fn an_adapter_entry_and_a_config_entry_route_through_the_same_lookup() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_adapter(Arc::new(StubAdapter {
+                name: "gateway",
+                base_url: "https://gateway.example/v1",
+            }))
+            .expect("adapter registration should succeed");
+        registry
+            .register(acme("acme", "https://acme.example/v1"))
+            .expect("registration should succeed");
+        let client = client(registry);
+
+        let adapter = client
+            .resolve_provider_for_model("gateway/fast-1")
+            .expect("the adapter entry claims its own prefix");
+        assert_eq!(adapter.base_url(), "https://gateway.example/v1");
+        assert_eq!(
+            adapter.strip_model_prefix("gateway/fast-1"),
+            "fast-1",
+            "the adapter's prefix is stripped"
+        );
+
+        let config = client
+            .resolve_provider_for_model("acme-7b")
+            .expect("the config entry claims the prefix it names");
+        assert_eq!(config.base_url(), "https://acme.example/v1");
+
+        let builtin = client
+            .resolve_provider_for_model("gpt-4o")
+            .expect("a model no entry claims keeps its built-in route");
+        assert_eq!(builtin.name(), "openai");
+    }
+
+    /// Revert line: keep `self.provider.matches_model` ahead of the registry lookup, and the
+    /// registry cannot point a built-in model prefix at its own endpoint.
+    #[test]
+    #[serial_test::serial(outbound_policy)]
+    fn a_registry_entry_outranks_the_built_in_provider_that_the_model_name_selects() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register(
+                provider::custom::CustomProviderConfig::new("gateway", "https://gateway.example/v1")
+                    .with_model_prefix("gpt-"),
+            )
+            .expect("registration should succeed");
+        let client = client(registry);
+
+        let routed = client
+            .resolve_provider_for_model("gpt-4o")
+            .expect("the registry claims the built-in prefix");
+        assert_eq!(routed.name(), "gateway");
+        assert_eq!(routed.base_url(), "https://gateway.example/v1");
+    }
+
+    #[test]
+    fn a_registry_that_does_not_claim_a_model_leaves_the_refusal_alone() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_adapter(Arc::new(StubAdapter {
+                name: "gateway",
+                base_url: "https://gateway.example/v1",
+            }))
+            .expect("adapter registration should succeed");
+        let client = client(registry);
+
+        let error = match client.resolve_provider_for_model("snowflake/snowflake-arctic") {
+            Err(error) => error,
+            Ok(provider) => panic!("a registry provider with no route is refused, not {}", provider.name()),
+        };
+        assert!(
+            matches!(error, LiterLlmError::BadRequest { status: 400, .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(outbound_policy)]
+    fn a_hint_names_an_adapter_entry_of_the_client_registry() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_adapter(Arc::new(StubAdapter {
+                name: "acme",
+                base_url: "https://acme.example/v1",
+            }))
+            .expect("adapter registration should succeed");
+        let client = DefaultClient::new(
+            ClientConfigBuilder::new("test-key").provider_registry(registry).build(),
+            Some("acme"),
+        )
+        .expect("the hint names the registry's adapter");
+
+        let routed = client
+            .resolve_provider_for_model("acme/fast-1")
+            .expect("the hinted adapter serves its own prefix");
+        assert_eq!(routed.base_url(), "https://acme.example/v1");
+    }
+
+    #[test]
+    #[serial_test::serial(outbound_policy)]
+    fn the_config_exposes_the_registry_and_lists_its_entries() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register(acme("acme", "https://acme.example/v1"))
+            .expect("registration should succeed");
+        let config = ClientConfigBuilder::new("test-key")
+            .provider_registry(Arc::clone(&registry))
+            .build();
+
+        assert!(Arc::ptr_eq(
+            config.provider_registry().expect("a registry is set"),
+            &registry
+        ));
+        let entry: RegisteredProvider = registry.get("acme").expect("the entry is stored");
+        assert_eq!(entry.name(), "acme");
+        assert!(
+            format!("{registry:?}").contains("acme"),
+            "the debug form names the entries"
+        );
     }
 }

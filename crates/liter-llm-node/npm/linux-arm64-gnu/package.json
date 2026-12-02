@@ -10,7 +10,7 @@
     }
   ],
   "name": "@xberg-io/liter-llm-linux-arm64-gnu",
-  "version": "2.7.2",
+  "version": "2.8.0",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -23,5 +23,5 @@
   "libc": ["glibc"],
   "engines": { "node": ">= 22" },
   "publishConfig": { "access": "public" },
-  "packageManager": "pnpm@12.18.0"
+  "packageManager": "pnpm@12.23.0"
 }

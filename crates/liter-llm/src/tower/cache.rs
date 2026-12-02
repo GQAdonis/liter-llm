@@ -84,8 +84,8 @@ use crate::vectorstore::VectorStore;
 tokio::task_local! {
     /// Records the cache outcome for the current request task.
     ///
-    /// Initialized by [`crate::tower::hooks::HooksService`] via
-    /// `CACHE_STATE_CELL.scope(Cell::new(CacheState::Bypass), fut)` before
+    /// Scoped by [`CacheStateLayer`] (or [`crate::tower::hooks::HooksService`])
+    /// via `CACHE_STATE_CELL.scope(Cell::new(CacheState::Bypass), fut)` before
     /// the inner service stack runs. `CacheService` and
     /// `SingleflightService` update the cell via [`record_cache_state`].
     pub static CACHE_STATE_CELL: Cell<CacheState>;
@@ -94,11 +94,130 @@ tokio::task_local! {
 /// Set the cache outcome for the current task.
 ///
 /// Uses `try_with` so that callers that run outside a `CACHE_STATE_CELL.scope`
-/// (e.g. in tests that do not involve `HooksLayer`) are silently ignored rather
-/// than panicking.
+/// (e.g. in tests that do not involve `CacheStateLayer` or `HooksLayer`) are
+/// silently ignored rather than panicking.
 #[cfg_attr(alef, alef(skip))]
 pub fn record_cache_state(state: CacheState) {
     let _ = CACHE_STATE_CELL.try_with(|c| c.set(state));
+}
+
+/// Return the cache outcome recorded for the current task.
+///
+/// [`CacheService`] writes the outcome into [`CACHE_STATE_CELL`]; the budget,
+/// rate-limit and cost layers read it here after the inner call resolves to
+/// decide whether a response was served from the cache instead of the
+/// provider. Returns [`CacheState::Bypass`] when no [`CacheStateLayer`] or
+/// [`crate::tower::hooks::HooksService`] scoped the cell, so a stack without
+/// either keeps charging every response.
+pub(crate) fn current_cache_state() -> CacheState {
+    CACHE_STATE_CELL.try_with(Cell::get).unwrap_or(CacheState::Bypass)
+}
+
+/// Returns `true` when the response was served from the cache instead of the
+/// provider, so charging its stored usage would double-count a call that was
+/// never made.
+///
+/// Returns `false` when no [`CacheStateLayer`] or
+/// [`crate::tower::hooks::HooksService`] scoped the cell, so a stack without
+/// either keeps charging every response.
+#[cfg_attr(alef, alef(skip))]
+#[must_use]
+pub fn current_cache_is_hit() -> bool {
+    current_cache_state().is_hit()
+}
+
+/// Run `future` with the cache-state cell scoped, returning its output and
+/// whether the response was served from the cache.
+///
+/// Reuses a scope an outer layer already opened so nested charging layers share
+/// one cell, and opens one when none is active so a stack that composes a budget
+/// or rate-limit layer directly over [`CacheLayer`] still sees the outcome
+/// without [`CacheStateLayer`].
+pub(crate) async fn observe_cache_state<F, T>(future: F) -> (T, bool)
+where
+    F: Future<Output = T> + Send,
+    T: Send,
+{
+    if CACHE_STATE_CELL.try_with(|_| ()).is_ok() {
+        let output = future.await;
+        (output, current_cache_state().is_hit())
+    } else {
+        CACHE_STATE_CELL
+            .scope(Cell::new(CacheState::Bypass), async {
+                let output = future.await;
+                let hit = CACHE_STATE_CELL.with(|c| c.get()).is_hit();
+                (output, hit)
+            })
+            .await
+    }
+}
+
+/// Tower [`Layer`] that scopes [`CACHE_STATE_CELL`] for the inner stack.
+///
+/// [`CacheService`] records the outcome of each lookup into the cell, and the
+/// budget, rate-limit and cost layers read it after the inner call resolves so
+/// a cache hit can be exempted from charging. [`crate::tower::hooks::HooksService`]
+/// scopes the same cell, but it is only installed when hooks or a usage sink are
+/// configured; this layer makes the outcome visible without either.
+///
+/// Place it outside every layer that reads the cell. Each reading layer also
+/// scopes the cell itself when none is active, so the layer is only needed when
+/// something outside them (for example a hook) must observe the outcome.
+#[cfg_attr(alef, alef(skip))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheStateLayer;
+
+#[cfg_attr(alef, alef(skip))]
+impl<S> Layer<S> for CacheStateLayer {
+    type Service = CacheStateService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        CacheStateService { inner }
+    }
+}
+
+/// Tower service produced by [`CacheStateLayer`].
+#[cfg_attr(alef, alef(skip))]
+pub struct CacheStateService<S> {
+    inner: S,
+}
+
+#[cfg_attr(alef, alef(skip))]
+impl<S: Clone> Clone for CacheStateService<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+#[cfg_attr(alef, alef(skip))]
+impl<S> Service<LlmRequest> for CacheStateService<S>
+where
+    S: Service<LlmRequest, Response = LlmResponse, Error = LiterLlmError> + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = LlmResponse;
+    type Error = LiterLlmError;
+    type Future = BoxFuture<'static, Result<LlmResponse>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: LlmRequest) -> Self::Future {
+        let fut = self.inner.call(req);
+        Box::pin(async move {
+            // ~keep Reuse a scope an outer layer already opened: nesting a second
+            // ~keep one would shadow it, and the cache would report into the inner
+            // ~keep cell that the outer readers cannot see.
+            if CACHE_STATE_CELL.try_with(|_| ()).is_ok() {
+                fut.await
+            } else {
+                CACHE_STATE_CELL.scope(Cell::new(CacheState::Bypass), fut).await
+            }
+        })
+    }
 }
 
 /// Storage backend for the response cache.
@@ -185,6 +304,7 @@ impl Default for CacheConfig {
 /// that must serialise on every read anyway.
 #[derive(Clone, Debug)]
 #[cfg_attr(alef, alef(skip))]
+#[non_exhaustive]
 pub enum CachedResponse {
     /// A cached chat completion response.
     Chat(ChatCompletionResponse),
@@ -268,6 +388,7 @@ impl CachedResponse {
 /// all fields (e.g. because the backing store does not expose TTL or hit
 /// counts) may return approximate values.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CacheMetadata {
     /// When the entry was written into the cache.
     pub inserted_at: Instant,
@@ -277,6 +398,19 @@ pub struct CacheMetadata {
     pub size_bytes: usize,
     /// Number of times this entry has been served since insertion.
     pub hit_count: u64,
+}
+
+impl CacheMetadata {
+    /// Build metadata for a freshly inserted entry with no recorded hits.
+    #[must_use]
+    pub fn new(inserted_at: Instant, ttl: Duration, size_bytes: usize) -> Self {
+        Self {
+            inserted_at,
+            ttl,
+            size_bytes,
+            hit_count: 0,
+        }
+    }
 }
 
 /// Pluggable cache backend.
@@ -805,17 +939,22 @@ impl<S> CacheService<S> {
 /// produce isolation keys correctly; previously both fields were hard-coded to
 /// `None`, which meant tenant A's response could be served to tenant B.
 ///
-/// # Field coverage (must stay in sync with [`crate::types::ChatCompletionRequest`])
+/// # Field coverage (default-deny)
 ///
-/// `params_json` must include every request field that changes the semantics
-/// of the response, or two requests that the caller considers different will
-/// collide on the same cache entry and one tenant's request could return
-/// another's response.  `tools`, `response_format`, and `seed` were
-/// previously omitted here; a request with `tools` attached could receive a
-/// cached response generated without any tools available. `stream` and
-/// `stream_options` are intentionally omitted for `Chat` — this function is
-/// only reached for the non-streaming `LlmRequestKind::Chat` variant, so those
-/// fields do not affect the cached payload.
+/// `params_json` is the serialised [`ChatCompletionRequest`] with `messages`
+/// removed and an explicit exclude list cleared: `stream`, `stream_options`,
+/// `user`, `metadata` and `store`.  Every other field therefore affects the
+/// cache key by default, so a field added to the request is covered without
+/// editing this function — the previous allowlist silently omitted
+/// `max_completion_tokens`, `logprobs`, `top_logprobs`, `audio`, `prediction`,
+/// `web_search_options` and `service_tier`, letting two semantically different
+/// requests share one cache entry.
+///
+/// The excluded fields are safe to ignore: `stream`/`stream_options` do not
+/// apply to the non-streaming `LlmRequestKind::Chat` variant that reaches this
+/// function, `metadata`/`store` only tag or persist the completion, and `user`
+/// is replaced by the `tenant_id` derivation below (a `"tenant:<id>"` user
+/// value still scopes the key).
 ///
 /// This is `pub(crate)` (not private) so that
 /// [`crate::tower::cache_negative::NegativeCacheService`] can derive the exact
@@ -837,24 +976,20 @@ pub(crate) fn strategy_key(strategy: &dyn CacheKeyStrategy, req: &LlmRequest) ->
     let (model, messages_json, params_json, tenant_id, system_prompt) = match &req.kind {
         LlmRequestKind::Chat(r) => {
             let msgs = serde_json::to_string(&r.messages).ok()?;
-            let params = serde_json::json!({
-                "temperature": r.temperature,
-                "top_p": r.top_p,
-                "max_tokens": r.max_tokens,
-                "n": r.n,
-                "stop": r.stop,
-                "presence_penalty": r.presence_penalty,
-                "frequency_penalty": r.frequency_penalty,
-                "logit_bias": r.logit_bias,
-                "tools": r.tools,
-                "tool_choice": r.tool_choice,
-                "parallel_tool_calls": r.parallel_tool_calls,
-                "response_format": r.response_format,
-                "seed": r.seed,
-                "reasoning_effort": r.reasoning_effort,
-                "modalities": r.modalities,
-                "extra_body": r.extra_body,
-            });
+            // ~keep Default-deny: start from the full request and remove only the fields
+            // ~keep that cannot affect the generated output, so a newly added field is part
+            // ~keep of the key without this list having to be updated.
+            let mut keyed = r.clone();
+            keyed.messages.clear();
+            keyed.stream = None;
+            keyed.stream_options = None;
+            keyed.user = None;
+            keyed.metadata = None;
+            keyed.store = None;
+            let mut params = serde_json::to_value(&keyed).ok()?;
+            // ~keep Messages are hashed separately in `messages_json`, so drop the key
+            // ~keep rather than leaving a constant empty array in the parameter hash.
+            params.as_object_mut()?.remove("messages");
             let tenant_id: Option<String> = req_tenant.or_else(|| {
                 r.user
                     .as_deref()
@@ -904,6 +1039,16 @@ pub(crate) fn strategy_key(strategy: &dyn CacheKeyStrategy, req: &LlmRequest) ->
     Some((key, body, tenant_id))
 }
 
+/// Whether the semantic tier may run for this decision.
+///
+/// A budget-denied request may only search when the configured embedding
+/// provider is local and free; a paid embedding call is skipped.
+fn semantic_lookup_allowed(decision: &CacheDecision, provider: Option<&Arc<dyn EmbeddingProvider>>) -> bool {
+    decision.use_semantic
+        && (super::budget::budget_denial().is_none()
+            || provider.is_some_and(|provider| !provider.incurs_provider_charge()))
+}
+
 impl<S> Service<LlmRequest> for CacheService<S>
 where
     S: Service<LlmRequest, Response = LlmResponse, Error = LiterLlmError> + Clone + Send + 'static,
@@ -931,7 +1076,14 @@ where
             stream,
             metadata: empty_meta,
         };
-        let decision: CacheDecision = self.cache_policy.decide(&ctx);
+        let mut decision: CacheDecision = self.cache_policy.decide(&ctx);
+        // ~keep Per-call headers can change what the provider returns (a scope or routing
+        // ~keep header, for example) and they are not part of the cache key, so a request
+        // ~keep that carries any must not share a stored response. Chat and embedding calls
+        // ~keep reach this service through the same path.
+        if req.options().is_some_and(|options| !options.headers().is_empty()) {
+            decision.bypass = true;
+        }
 
         let key_and_body = if decision.bypass {
             None
@@ -946,9 +1098,11 @@ where
         // ~keep Consume the poll-ready service instance and leave a fresh standby clone.
         let standby = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, standby);
-        let fut = inner.call(req);
 
         Box::pin(async move {
+            // ~keep A cache lookup can wait on a remote store or an embedding call; a hedged
+            // ~keep attempt cancelled there has not reached the provider and owes no estimate.
+            super::budget::begin_attempt_preflight();
             if decision.use_exact
                 && let Some((k, ref body, _)) = key_and_body
                 && let Some(cached) = store.get(k, body).await
@@ -963,7 +1117,9 @@ where
                 crate::tower::metrics::record_cache_tier_miss("", &model, "exact");
             }
 
-            if decision.use_semantic
+            // ~keep A denied request may still run a semantic lookup when the embedding
+            // ~keep provider is local and charges nothing; a paid lookup is skipped.
+            if semantic_lookup_allowed(&decision, embedding_provider.as_ref())
                 && let (Some(ep), Some(vs)) = (&embedding_provider, &vector_store)
                 && let Some((_, ref body, ref tenant_id)) = key_and_body
             {
@@ -999,7 +1155,13 @@ where
             } else {
                 CacheState::Miss
             });
-            let resp = fut.await?;
+            // ~keep A rejected call may still be served from cache, but must not dispatch.
+            if let Some(super::budget::BudgetVerdict::Reject { reason, dimension }) = super::budget::budget_denial() {
+                return Err(super::budget::rejection_error(&reason, &dimension));
+            }
+            // ~keep The lookup completed without a hit, so the provider call begins at `await`.
+            super::budget::mark_attempt_dispatched();
+            let resp = inner.call(req).await?;
 
             if let Some((k, body, tenant_id)) = key_and_body {
                 let cached = match &resp {
@@ -1076,6 +1238,50 @@ mod tests {
             .await
             .expect("service call should not fail");
         assert_eq!(call_count.load(Ordering::SeqCst), 1, "second call should hit cache");
+    }
+
+    #[tokio::test]
+    async fn a_request_with_per_call_headers_bypasses_the_cache() {
+        use crate::CallOptions;
+
+        let config = CacheConfig {
+            backend: CacheBackend::default(),
+            max_entries: 10,
+            ttl: Duration::from_secs(60),
+        };
+        let layer = CacheLayer::new(config);
+        let client = MockClient::ok();
+        let call_count = Arc::clone(&client.call_count);
+        let mut svc = layer.layer(LlmService::new(client));
+
+        let with_header = |value: &str| {
+            LlmRequest::Chat(chat_req("gpt-4")).with_options(CallOptions::new().with_header("x-scope", value))
+        };
+
+        svc.call(with_header("a")).await.expect("first header call");
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
+        svc.call(with_header("a")).await.expect("repeated header call");
+        assert_eq!(
+            call_count.load(Ordering::SeqCst),
+            2,
+            "a repeated per-call header must not share a stored response"
+        );
+        svc.call(with_header("b")).await.expect("different header call");
+        assert_eq!(
+            call_count.load(Ordering::SeqCst),
+            3,
+            "a different per-call header must not share a stored response"
+        );
+
+        svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await.expect("plain call");
+        svc.call(LlmRequest::Chat(chat_req("gpt-4")))
+            .await
+            .expect("plain repeat");
+        assert_eq!(
+            call_count.load(Ordering::SeqCst),
+            4,
+            "requests without per-call headers keep the existing caching policy"
+        );
     }
 
     #[tokio::test]
@@ -1549,6 +1755,7 @@ mod tests {
             Message::System(SystemMessage {
                 content: "You are a helpful assistant.".into(),
                 name: None,
+                cache_control: None,
             }),
             Message::User(UserMessage {
                 content: UserContent::Text("Hello".into()),
@@ -1561,6 +1768,7 @@ mod tests {
             Message::System(SystemMessage {
                 content: "You are a pirate.".into(),
                 name: None,
+                cache_control: None,
             }),
             Message::User(UserMessage {
                 content: UserContent::Text("Hello".into()),
@@ -2098,6 +2306,7 @@ mod tests {
                 parameters: None,
                 strict: None,
             },
+            cache_control: None,
         }]);
 
         let mut with_response_format = base.clone();
@@ -2154,6 +2363,275 @@ mod tests {
         assert_ne!(
             query.0, document.0,
             "a different `input_type` must change the cache key"
+        );
+    }
+
+    /// Default-deny key coverage: every field that can change the generated
+    /// completion must change the cache key. The previous allowlist omitted
+    /// these seven, so two requests differing only in one of them shared a
+    /// cache entry and one caller could receive a response generated for the
+    /// other.
+    #[test]
+    fn chat_cache_key_includes_every_output_affecting_field() {
+        use crate::types::ChatCompletionRequest;
+
+        let key = |req: ChatCompletionRequest| {
+            strategy_key(&ExactHashStrategy, &LlmRequest::Chat(req))
+                .expect("chat request is cacheable")
+                .0
+        };
+
+        let base = chat_req("gpt-4");
+        let base_key = key(base.clone());
+
+        let variants = [
+            (
+                "max_completion_tokens",
+                ChatCompletionRequest {
+                    max_completion_tokens: Some(256),
+                    ..base.clone()
+                },
+            ),
+            (
+                "logprobs",
+                ChatCompletionRequest {
+                    logprobs: Some(true),
+                    ..base.clone()
+                },
+            ),
+            (
+                "top_logprobs",
+                ChatCompletionRequest {
+                    top_logprobs: Some(3),
+                    ..base.clone()
+                },
+            ),
+            (
+                "audio",
+                ChatCompletionRequest {
+                    audio: Some(serde_json::json!({"voice": "alloy", "format": "wav"})),
+                    ..base.clone()
+                },
+            ),
+            (
+                "prediction",
+                ChatCompletionRequest {
+                    prediction: Some(serde_json::json!({"type": "content", "content": "known prefix"})),
+                    ..base.clone()
+                },
+            ),
+            (
+                "web_search_options",
+                ChatCompletionRequest {
+                    web_search_options: Some(serde_json::json!({"search_context_size": "high"})),
+                    ..base.clone()
+                },
+            ),
+            (
+                "service_tier",
+                ChatCompletionRequest {
+                    service_tier: Some("flex".into()),
+                    ..base.clone()
+                },
+            ),
+        ];
+
+        for (field, variant) in variants {
+            let variant_key = key(variant);
+            assert_ne!(
+                base_key, variant_key,
+                "changing `{field}` must change the cache key; it previously shared one with the base request"
+            );
+        }
+    }
+
+    /// Infrastructure fields are outside the key: they do not change the
+    /// generated completion, so including them would only fragment the cache.
+    #[test]
+    fn chat_cache_key_ignores_infrastructure_fields() {
+        use std::collections::BTreeMap;
+
+        use crate::types::{ChatCompletionRequest, StreamOptions};
+
+        let key = |req: ChatCompletionRequest| {
+            strategy_key(&ExactHashStrategy, &LlmRequest::Chat(req))
+                .expect("chat request is cacheable")
+                .0
+        };
+
+        let base = chat_req("gpt-4");
+        let base_key = key(base.clone());
+
+        let variants = [
+            (
+                "stream",
+                ChatCompletionRequest {
+                    stream: Some(true),
+                    ..base.clone()
+                },
+            ),
+            (
+                "stream_options",
+                ChatCompletionRequest {
+                    stream_options: Some(StreamOptions {
+                        include_usage: Some(true),
+                    }),
+                    ..base.clone()
+                },
+            ),
+            (
+                "user",
+                ChatCompletionRequest {
+                    user: Some("end-user-123".into()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "metadata",
+                ChatCompletionRequest {
+                    metadata: Some(BTreeMap::from([("trace".into(), "abc".into())])),
+                    ..base.clone()
+                },
+            ),
+            (
+                "store",
+                ChatCompletionRequest {
+                    store: Some(true),
+                    ..base.clone()
+                },
+            ),
+        ];
+
+        for (field, variant) in variants {
+            let variant_key = key(variant);
+            assert_eq!(
+                base_key, variant_key,
+                "changing `{field}` must not change the cache key"
+            );
+        }
+    }
+
+    /// `user` stays out of the parameter hash but still feeds the
+    /// `tenant:<id>` derivation, so tenant isolation survives the exclusion.
+    #[test]
+    fn chat_cache_key_keeps_user_derived_tenant_scope() {
+        let with_user = |user: &str| {
+            let mut req = chat_req("gpt-4");
+            req.user = Some(user.into());
+            strategy_key(&ExactHashStrategy, &LlmRequest::Chat(req)).expect("chat request is cacheable")
+        };
+
+        let acme = with_user("tenant:acme");
+        let globex = with_user("tenant:globex");
+
+        assert_eq!(acme.2.as_deref(), Some("acme"), "user must derive the tenant id");
+        assert_eq!(globex.2.as_deref(), Some("globex"), "user must derive the tenant id");
+        assert_ne!(
+            acme.0, globex.0,
+            "different `tenant:<id>` users must not share a cache key"
+        );
+    }
+
+    /// A cache lookup clears the hedged attempt's dispatch flag and forwarding a
+    /// miss sets it again, so a loser cancelled during lookup is not charged.
+    #[tokio::test]
+    async fn cache_lookup_clears_dispatch_until_the_provider_miss() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        use crate::tower::budget::{attempt_dispatch, current_attempt_dispatch, scope_attempt};
+
+        struct ObservingStore {
+            inner: Arc<InMemoryStore>,
+            lookups: Arc<Mutex<Vec<bool>>>,
+        }
+
+        impl CacheStore for ObservingStore {
+            fn get(
+                &self,
+                key: u64,
+                request_body: &str,
+            ) -> Pin<Box<dyn Future<Output = Option<CachedResponse>> + Send + '_>> {
+                self.lookups
+                    .lock()
+                    .expect("test mutex")
+                    .push(current_attempt_dispatch().is_some_and(|dispatch| dispatch.is_dispatched()));
+                self.inner.get(key, request_body)
+            }
+
+            fn put(
+                &self,
+                key: u64,
+                request_body: String,
+                response: CachedResponse,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                self.inner.put(key, request_body, response)
+            }
+
+            fn remove(&self, key: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                self.inner.remove(key)
+            }
+        }
+
+        #[derive(Clone)]
+        struct DispatchProbe {
+            started: Arc<Mutex<Vec<bool>>>,
+        }
+
+        impl tower::Service<LlmRequest> for DispatchProbe {
+            type Response = LlmResponse;
+            type Error = LiterLlmError;
+            type Future = crate::client::BoxFuture<'static, crate::error::Result<LlmResponse>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<crate::error::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _req: LlmRequest) -> Self::Future {
+                let started = Arc::clone(&self.started);
+                Box::pin(async move {
+                    started
+                        .lock()
+                        .expect("test mutex")
+                        .push(current_attempt_dispatch().is_some_and(|dispatch| dispatch.is_dispatched()));
+                    Ok(LlmResponse::Chat(crate::tower::tests_common::make_chat_response(
+                        "gpt-4",
+                    )))
+                })
+            }
+        }
+
+        let config = CacheConfig::default();
+        let lookups = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(ObservingStore {
+            inner: Arc::new(InMemoryStore::new(&config)),
+            lookups: Arc::clone(&lookups),
+        });
+        let mut cache = CacheLayer::with_store_and_config(store, &config).layer(DispatchProbe {
+            started: Arc::clone(&started),
+        });
+
+        let dispatch = attempt_dispatch(Arc::new(AtomicBool::new(false)));
+        scope_attempt(dispatch, async move {
+            // ~keep Let `CacheService` clear the flag itself; clearing it here would mask a
+            // ~keep missing production transition and still pass both assertions.
+            cache
+                .call(LlmRequest::Chat(chat_req("gpt-4")))
+                .await
+                .expect("the miss must reach the provider");
+        })
+        .await;
+
+        assert_eq!(
+            *lookups.lock().expect("test mutex"),
+            vec![false],
+            "the lookup must run with dispatch cleared"
+        );
+        assert_eq!(
+            *started.lock().expect("test mutex"),
+            vec![true],
+            "forwarding a miss must mark dispatch before the provider"
         );
     }
 }

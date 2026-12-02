@@ -240,6 +240,7 @@ fn test_state(config_toml: &str) -> AppState {
         config: Arc::new(ArcSwap::new(Arc::new(config))),
         secret_registry,
         shutdown: None,
+        readiness_probes: Default::default(),
         usage_sink: None,
     }
 }
@@ -504,9 +505,11 @@ fn realtime_master_key_not_leaked_to_upstream() {
 
     let ctx_a = KeyContext {
         key_id: "vk-team-a".into(),
+        api_key_id: None,
         allowed_models: Some(vec!["gpt-4o-realtime".into()]),
         is_master: false,
         tenant_id: liter_llm::tenant::TenantId::from("vk-team-a"),
+        limits: liter_llm::tenant::RequestLimits::default(),
     };
     let resolved_a = resolve_upstream_credential(&ctx_a, &vk_configs, "gpt-4o-realtime");
     assert_eq!(
@@ -517,9 +520,11 @@ fn realtime_master_key_not_leaked_to_upstream() {
 
     let ctx_b = KeyContext {
         key_id: "vk-team-b".into(),
+        api_key_id: None,
         allowed_models: Some(vec!["gpt-4o-realtime".into()]),
         is_master: false,
         tenant_id: liter_llm::tenant::TenantId::from("vk-team-b"),
+        limits: liter_llm::tenant::RequestLimits::default(),
     };
     let resolved_b = resolve_upstream_credential(&ctx_b, &vk_configs, "gpt-4o-realtime");
     assert_eq!(
@@ -553,9 +558,11 @@ fn realtime_credential_model_allowlist_respected() {
 
     let ctx = KeyContext {
         key_id: "vk-1".into(),
+        api_key_id: None,
         allowed_models: None,
         is_master: false,
         tenant_id: liter_llm::tenant::TenantId::from("vk-1"),
+        limits: liter_llm::tenant::RequestLimits::default(),
     };
 
     let matched = resolve_upstream_credential(&ctx, &vk_configs, "gpt-4o-realtime-preview");
@@ -574,9 +581,11 @@ fn realtime_credential_model_allowlist_respected() {
 fn realtime_websocket_denies_unallowed_model_with_403() {
     let ctx = KeyContext {
         key_id: "vk-restricted".into(),
+        api_key_id: None,
         allowed_models: Some(vec!["gpt-4o".into()]),
         is_master: false,
         tenant_id: liter_llm::tenant::TenantId::from("vk-restricted"),
+        limits: liter_llm::tenant::RequestLimits::default(),
     };
 
     assert!(

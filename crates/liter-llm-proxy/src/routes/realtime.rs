@@ -108,12 +108,13 @@ pub struct RealtimeQueryParams {
 /// Unlike unary endpoints, a realtime session never runs through
 /// `ServicePool::get_service`'s Tower stack (there is no discrete
 /// `LlmRequest`/`LlmResponse` per WebSocket message), so `KeyLimitLayer` and
-/// `BudgetLedgerLayer` never see it. [`ServicePool::check_realtime_session_start`]
+/// `BudgetLedgerLayer` never see it. [`ServicePool::check_realtime_session_start_for_key`]
 /// closes that gap at session establishment — **before** the upgrade — reusing
-/// the SAME per-key rpm window and budget ledger unary calls use, rather than
-/// a parallel realtime-only implementation. See that method's docs for what
-/// it can and cannot enforce (it cannot meter the live session's own token
-/// usage, only gate on rpm and already-recorded spend).
+/// the SAME per-key rpm window and budget ledger unary calls use, including the
+/// limits an injected `KeyResolver` supplied for the key, rather than a
+/// parallel realtime-only implementation. See that method's docs for what it
+/// can and cannot enforce (it cannot meter the live session's own token usage,
+/// only gate on rpm and already-recorded spend).
 pub async fn realtime_websocket(
     ws: WebSocketUpgrade,
     Query(params): Query<RealtimeQueryParams>,
@@ -132,7 +133,7 @@ pub async fn realtime_websocket(
 
     if let Err(err) = state
         .service_pool
-        .check_realtime_session_start(&key_ctx.tenant_id, &model)
+        .check_realtime_session_start_for_key(&key_ctx, &model)
         .await
     {
         return err.into_response();
@@ -655,12 +656,7 @@ pub(crate) async fn apply_guardrails_input(
         if !guardrail.supported_stages().contains(&GuardrailStage::Input) {
             continue;
         }
-        let ctx = GuardrailContext {
-            request: &current,
-            response: None,
-            chunk: None,
-            metadata,
-        };
+        let ctx = GuardrailContext::new(&current, metadata);
         match guardrail.check(GuardrailStage::Input, &ctx).await {
             GuardrailDecision::Block { reason, code } => {
                 return GuardrailOutcome::Block { reason, code };
@@ -669,6 +665,7 @@ pub(crate) async fn apply_guardrails_input(
                 current = new_payload;
             }
             GuardrailDecision::Allow => {}
+            _ => {}
         }
     }
 
@@ -687,12 +684,7 @@ pub(crate) async fn apply_guardrails_output_chunk(
         if !guardrail.supported_stages().contains(&GuardrailStage::OutputChunk) {
             continue;
         }
-        let ctx = GuardrailContext {
-            request: &current,
-            response: None,
-            chunk: Some(&payload_str),
-            metadata,
-        };
+        let ctx = GuardrailContext::new(&current, metadata).with_chunk(Some(&payload_str));
         match guardrail.check(GuardrailStage::OutputChunk, &ctx).await {
             GuardrailDecision::Block { reason, code } => {
                 return GuardrailOutcome::Block { reason, code };
@@ -701,6 +693,7 @@ pub(crate) async fn apply_guardrails_output_chunk(
                 current = new_payload;
             }
             GuardrailDecision::Allow => {}
+            _ => {}
         }
     }
     GuardrailOutcome::Allow(current)
@@ -730,6 +723,7 @@ pub(crate) fn event_type_label(event: &RealtimeEvent) -> &'static str {
         RealtimeEvent::RateLimitsUpdated { .. } => "rate_limits.updated",
         RealtimeEvent::Error { .. } => "error",
         RealtimeEvent::Raw { .. } => "raw",
+        _ => "unknown",
     }
 }
 

@@ -2,9 +2,13 @@
 
 use serde_json::{Value, json};
 
-use super::replay::{insert_by_index, positioned_blocks, replayed_thinking_blocks};
-use super::{DEFAULT_MAX_TOKENS, is_hosted_tool_type, sanitize_tool_call_id};
+use super::replay::{insert_by_index, positioned_blocks, replayed_blocks};
+use super::{DEFAULT_MAX_TOKENS, is_hosted_tool_type};
 use crate::error::{LiterLlmError, Result};
+
+mod tool_message;
+
+use tool_message::{convert_function_message, convert_tool_message};
 
 /// Transform an OpenAI-format request body into Anthropic Messages API format.
 ///
@@ -40,6 +44,7 @@ pub(super) fn transform_request(body: &mut Value) -> Result<()> {
         return Err(LiterLlmError::BadRequest {
             message: "messages must contain at least one non-empty message".to_owned(),
             status: 400,
+            upstream: None,
         });
     }
 
@@ -49,10 +54,12 @@ pub(super) fn transform_request(body: &mut Value) -> Result<()> {
     apply_max_tokens(body);
     apply_stop_sequences(body);
     apply_tool_choice(body);
+    apply_parallel_tool_calls(body);
     convert_tools(body);
     apply_reasoning_effort(body, caller_set_max_tokens);
     apply_response_format(body);
     warn_on_dropped_params(body);
+    apply_user_and_service_tier(body);
     strip_unsupported_params(body);
     prepare_extra_body(body);
 
@@ -88,6 +95,7 @@ fn take_messages(body: &mut Value) -> Result<Vec<Value>> {
         return Err(LiterLlmError::BadRequest {
             message: "messages array must not be empty".to_owned(),
             status: 400,
+            upstream: None,
         });
     }
     Ok(messages)
@@ -175,6 +183,30 @@ fn apply_tool_choice(body: &mut Value) {
         return;
     }
     body["tool_choice"] = convert_tool_choice(&tool_choice);
+}
+
+/// Map `parallel_tool_calls: false` onto `tool_choice.disable_parallel_tool_use`, creating an
+/// `auto` choice only when tools are present; `{"type": "none"}` is left alone.
+fn apply_parallel_tool_calls(body: &mut Value) {
+    let Some(parallel) = body.as_object_mut().and_then(|o| o.remove("parallel_tool_calls")) else {
+        return;
+    };
+    if parallel.as_bool() != Some(false) {
+        return;
+    }
+    if let Some(choice) = body.get_mut("tool_choice").and_then(Value::as_object_mut) {
+        if matches!(choice["type"].as_str(), Some("auto" | "any" | "tool")) {
+            choice.insert("disable_parallel_tool_use".to_owned(), Value::Bool(true));
+        }
+        return;
+    }
+    let has_tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty());
+    if has_tools {
+        body["tool_choice"] = json!({"type": "auto", "disable_parallel_tool_use": true});
+    }
 }
 
 /// Convert OpenAI `function` tool wrappers to Anthropic `input_schema` tools,
@@ -528,6 +560,36 @@ fn warn_on_dropped_params(body: &Value) {
     }
 }
 
+/// Anthropic's maximum `metadata.user_id` length, in characters.
+const MAX_METADATA_USER_ID_CHARS: usize = 512;
+
+/// Map `user` and `service_tier` onto their Messages API equivalents. `metadata` is always
+/// removed; a valid `user` rebuilds the field as the opaque `metadata.user_id`.
+fn apply_user_and_service_tier(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    obj.remove("metadata");
+    if let Some(user) = obj.remove("user") {
+        match user.as_str() {
+            Some(user) if user.chars().count() <= MAX_METADATA_USER_ID_CHARS => {
+                obj.insert("metadata".to_owned(), json!({"user_id": user}));
+            }
+            Some(_) => {
+                tracing::warn!("`user` exceeds Anthropic's 512-character `metadata.user_id` limit; field dropped")
+            }
+            None => tracing::warn!("`user` is not a string; field dropped"),
+        }
+    }
+    if let Some(tier) = obj.remove("service_tier") {
+        if matches!(tier.as_str(), Some("auto" | "standard_only")) {
+            obj.insert("service_tier".to_owned(), tier);
+        } else {
+            tracing::warn!("`service_tier` must be `auto` or `standard_only` for Anthropic; field dropped");
+        }
+    }
+}
+
 /// Remove fields Anthropic does not accept.
 fn strip_unsupported_params(body: &mut Value) {
     // ~keep Keep `stream` in the body; Anthropic requires it for streaming responses.
@@ -538,14 +600,10 @@ fn strip_unsupported_params(body: &mut Value) {
             "frequency_penalty",
             "logit_bias",
             "stream_options",
-            "parallel_tool_calls",
-            "service_tier",
-            "user",
             "reasoning_effort",
             "logprobs",
             "top_logprobs",
             "store",
-            "metadata",
             "prediction",
             "audio",
             "web_search_options",
@@ -645,8 +703,8 @@ fn convert_message_to_anthropic(msg: Value) -> Result<Value> {
     Ok(match role {
         "user" => convert_user_message(&msg),
         "assistant" => convert_assistant_message(&msg)?,
-        "tool" => convert_tool_message(&msg),
-        "function" => convert_function_message(&msg),
+        "tool" => convert_tool_message(&msg)?,
+        "function" => convert_function_message(&msg)?,
         _ => msg,
     })
 }
@@ -665,26 +723,114 @@ fn convert_user_message(msg: &Value) -> Value {
     user_msg
 }
 
-/// An `assistant` message: text (a string or a list of text parts) and tool calls
-/// become `text` / `tool_use` blocks, and `thinking_blocks` go back where the reply had them.
-/// A turn with none of these gets an empty `content`; [`has_content`] drops it.
+/// An `assistant` message: text and client tool calls become `text` / `tool_use` blocks,
+/// while `thinking_blocks` and `server_tool_blocks` go back where the reply had them. A
+/// turn with none of these gets an empty `content`; [`has_content`] drops it.
 fn convert_assistant_message(msg: &Value) -> Result<Value> {
-    let thinking = replayed_thinking_blocks(msg.get("thinking_blocks"))?;
+    let replayed = replayed_blocks(msg)?;
     let tool_uses = tool_use_blocks(msg);
 
     let positioned = match msg.get("content") {
-        Some(Value::String(text)) => positioned_blocks(text, msg.get("cache_control"), &tool_uses, &thinking),
-        None | Some(Value::Null) => positioned_blocks("", None, &tool_uses, &thinking),
+        Some(Value::String(text)) => positioned_blocks(text, msg.get("cache_control"), &tool_uses, &replayed),
+        None | Some(Value::Null) => positioned_blocks("", None, &tool_uses, &replayed),
         Some(_) => None,
     };
-    let blocks = positioned.unwrap_or_else(|| {
+    let mut blocks = positioned.unwrap_or_else(|| {
         let mut blocks = text_blocks(msg);
         blocks.extend(tool_uses);
-        insert_by_index(&mut blocks, thinking);
+        insert_by_index(&mut blocks, replayed);
         blocks
     });
+    attach_citations(&mut blocks, msg.get("citations"));
 
     Ok(json!({"role": "assistant", "content": blocks}))
+}
+
+/// Put each citation back on the text block it cited. Anthropic requires a web search
+/// citation's `encrypted_index` back in later turns.
+///
+/// A typed citation carries the offset of its text block, so it goes back on the block that
+/// contains that offset. A citation without one (a raw body, or a hand-built message) falls
+/// back to the block whose text contains its `cited_text`, and then to the last text block:
+/// a citation is never dropped.
+fn attach_citations(blocks: &mut [Value], citations: Option<&Value>) {
+    let Some(citations) = citations.and_then(Value::as_array) else {
+        return;
+    };
+    let ranges = text_block_ranges(blocks);
+    let Some(last) = ranges.last().map(|(index, _, _)| *index) else {
+        return;
+    };
+    for entry in citations {
+        let Some((citation, text_offset)) = citation_entry(entry) else {
+            continue;
+        };
+        let target = text_offset
+            .and_then(|offset| ranges.iter().find(|(_, start, end)| (*start..=*end).contains(&offset)))
+            .map(|(index, _, _)| *index)
+            .or_else(|| cited_text_block(blocks, &ranges, &citation))
+            .unwrap_or(last);
+        if let Some(existing) = blocks[target].get_mut("citations").and_then(Value::as_array_mut) {
+            existing.push(citation);
+        } else {
+            blocks[target]["citations"] = json!([citation]);
+        }
+    }
+}
+
+/// The `(block index, start, end)` text range of each text block, in byte offsets of the
+/// turn's joined `content`.
+fn text_block_ranges(blocks: &[Value]) -> Vec<(usize, u32, u32)> {
+    let mut ranges = Vec::new();
+    let mut offset = 0u32;
+    for (index, block) in blocks.iter().enumerate() {
+        if block.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        let length = block
+            .get("text")
+            .and_then(Value::as_str)
+            .map_or(0, |text| u32::try_from(text.len()).unwrap_or(u32::MAX));
+        ranges.push((index, offset, offset.saturating_add(length)));
+        offset = offset.saturating_add(length);
+    }
+    ranges
+}
+
+/// The citation and its text block offset. A typed message carries a `CitationEntry` object; a
+/// raw body carries the citation itself, and an older payload carries compact JSON text.
+fn citation_entry(entry: &Value) -> Option<(Value, Option<u32>)> {
+    if let Some(citation) = entry.get("citation") {
+        let citation = match citation {
+            Value::String(text) => serde_json::from_str(text).ok()?,
+            value => value.clone(),
+        };
+        let text_offset = entry
+            .get("text_offset")
+            .and_then(Value::as_u64)
+            .and_then(|offset| u32::try_from(offset).ok());
+        return Some((citation, text_offset));
+    }
+    match entry {
+        Value::String(text) => serde_json::from_str(text).ok().map(|citation| (citation, None)),
+        Value::Object(_) => Some((entry.clone(), None)),
+        _ => None,
+    }
+}
+
+/// The text block whose text contains the citation's `cited_text`, when it names one.
+fn cited_text_block(blocks: &[Value], ranges: &[(usize, u32, u32)], citation: &Value) -> Option<usize> {
+    let cited_text = citation.get("cited_text").and_then(Value::as_str)?;
+    if cited_text.is_empty() {
+        return None;
+    }
+    ranges.iter().find_map(|(index, _, _)| {
+        blocks[*index]
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains(cited_text))
+            .then_some(*index)
+    })
 }
 
 /// The `text` blocks of an assistant message's content.
@@ -733,7 +879,14 @@ fn tool_use_blocks(msg: &Value) -> Vec<Value> {
                 .pointer("/function/arguments")
                 .and_then(|v| v.as_str())
                 .unwrap_or("{}");
-            let input: Value = serde_json::from_str(arguments_str).unwrap_or_else(|_| json!({}));
+            let input: Value = serde_json::from_str(arguments_str).unwrap_or_else(|error| {
+                tracing::warn!(
+                    %error,
+                    "Anthropic tool_calls[].function.arguments was not valid JSON; using an \
+                     empty object"
+                );
+                json!({})
+            });
             json!({
                 "type": "tool_use",
                 "id": id,
@@ -744,49 +897,8 @@ fn tool_use_blocks(msg: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// A `tool` message: a `user` turn carrying one `tool_result` block.
-fn convert_tool_message(msg: &Value) -> Value {
-    let raw_id = msg.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
-    let tool_use_id = sanitize_tool_call_id(raw_id);
-
-    let result_content = convert_tool_result_content_to_anthropic(msg.get("content"));
-
-    let mut tool_result_block = tool_result_block(&tool_use_id, result_content);
-
-    if let Some(cc) = msg.get("cache_control") {
-        tool_result_block["cache_control"] = cc.clone();
-    }
-
-    json!({
-        "role": "user",
-        "content": [tool_result_block]
-    })
-}
-
-/// A legacy `function` message: a `user` turn carrying one `tool_result` block
-/// keyed by the sanitized function name.
-fn convert_function_message(msg: &Value) -> Value {
-    let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let sanitized_name = sanitize_tool_call_id(name);
-    let result_content = convert_tool_result_content_to_anthropic(msg.get("content"));
-    json!({
-        "role": "user",
-        "content": [tool_result_block(&sanitized_name, result_content)]
-    })
-}
-
-/// A `tool_result` block. Anthropic documents `content` as optional and a text block
-/// as non-empty, so a result with no content blocks omits the field.
-fn tool_result_block(tool_use_id: &str, content: Vec<Value>) -> Value {
-    let mut block = json!({"type": "tool_result", "tool_use_id": tool_use_id});
-    if !content.is_empty() {
-        block["content"] = json!(content);
-    }
-    block
-}
-
 /// Convert OpenAI user content (string or content-part array) to Anthropic content blocks.
-fn convert_user_content_to_anthropic(content: Option<&Value>) -> Vec<Value> {
+pub(super) fn convert_user_content_to_anthropic(content: Option<&Value>) -> Vec<Value> {
     match content {
         None => vec![],
         Some(Value::String(s)) if is_blank(s) => vec![],
@@ -854,31 +966,6 @@ fn convert_user_content_to_anthropic(content: Option<&Value>) -> Vec<Value> {
         }
         Some(other) => vec![json!({"type": "text", "text": other.to_string()})],
     }
-}
-
-/// Convert a `ToolMessage::content` value (plain string or content-part array) to
-/// Anthropic `tool_result` content blocks.
-///
-/// Reuses [`convert_user_content_to_anthropic`] for the text/image mapping —
-/// Anthropic's `tool_result.content` accepts `TextBlockParam | ImageBlockParam`,
-/// the same blocks a user turn emits for those two part types. Unlike a user
-/// turn, Anthropic's API does not accept a `document` (or any other) block
-/// inside `tool_result`, so any such part degrades to a text block instead of
-/// being silently dropped. ~keep
-fn convert_tool_result_content_to_anthropic(content: Option<&Value>) -> Vec<Value> {
-    convert_user_content_to_anthropic(content)
-        .into_iter()
-        .map(|block| match block.get("type").and_then(|t| t.as_str()) {
-            Some("text") | Some("image") => block,
-            other => {
-                tracing::warn!(
-                    block_type = other.unwrap_or("unknown"),
-                    "anthropic tool_result: unsupported content block degraded to text"
-                );
-                json!({"type": "text", "text": "[unsupported content in tool result]"})
-            }
-        })
-        .collect()
 }
 
 /// Map an OpenAI `tool_choice` value to Anthropic format.

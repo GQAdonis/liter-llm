@@ -20,7 +20,7 @@ use liter_llm::client::{BoxFuture, BoxStream, LlmClient};
 use liter_llm::error::{LiterLlmError, Result};
 use liter_llm::tower::LlmService;
 use liter_llm::tower::budget::{BudgetConfig, BudgetLayer, BudgetState, Enforcement};
-use liter_llm::tower::cache::{CacheBackend, CacheConfig, CacheLayer};
+use liter_llm::tower::cache::{CacheBackend, CacheConfig, CacheLayer, CacheStateLayer};
 use liter_llm::tower::cooldown::CooldownLayer;
 use liter_llm::tower::hooks::{HooksLayer, LlmHook};
 use liter_llm::tower::rate_limit::{ModelRateLimitLayer, RateLimitConfig};
@@ -80,6 +80,9 @@ fn make_chat_response(model: &str) -> ChatCompletionResponse {
                 function_call: None,
                 reasoning_content: None,
                 thinking_blocks: None,
+                thought_signatures: None,
+                server_tool_blocks: None,
+                citations: None,
             },
             finish_reason: Some(FinishReason::Stop),
             logprobs: None,
@@ -227,6 +230,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -240,6 +244,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -249,6 +254,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -258,6 +264,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -267,6 +274,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -276,6 +284,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -285,6 +294,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -294,6 +304,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -303,6 +314,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -312,6 +324,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -321,6 +334,7 @@ impl LlmClient for RateLimitedMockClient {
             Err(LiterLlmError::RateLimited {
                 message: "too many requests".into(),
                 retry_after: None,
+                upstream: None,
             })
         })
     }
@@ -403,13 +417,11 @@ fn chat_req(model: &str) -> ChatCompletionRequest {
 ///   Request -> Budget (pre-check) -> Cache -> [inner service if miss]
 ///   Response <- Budget (record cost) <- Cache <- [inner response or cached]
 ///
-/// On a cache hit the response still flows through the budget layer's post-flight
-/// cost recording. Whether the cost is re-counted depends on whether the cached
-/// response contains `usage` data. Since cached responses preserve the original
-/// `Usage`, the budget layer WILL record cost again on cache hits. This test
-/// documents that behavior.
+/// A cached response preserves the original `Usage`, but no provider call
+/// billed it. `CacheStateLayer` scopes the cache outcome for the budget layer,
+/// which skips cost recording for a hit by default.
 #[tokio::test]
-async fn cache_plus_budget_cache_hit_does_record_cost_again() {
+async fn cache_plus_budget_cache_hit_does_not_record_cost_again() {
     let budget_state = Arc::new(BudgetState::new());
     let budget_config = BudgetConfig {
         global_limit: Some(1.0),
@@ -428,16 +440,17 @@ async fn cache_plus_budget_cache_hit_does_record_cost_again() {
 
     let base = LlmService::new(client);
     let with_cache = CacheLayer::new(cache_config).layer(base);
-    let mut svc = BudgetLayer::new(budget_config, Arc::clone(&budget_state)).layer(with_cache);
+    let with_budget = BudgetLayer::new(budget_config, Arc::clone(&budget_state)).layer(with_cache);
+    let mut svc = CacheStateLayer.layer(with_budget);
 
-    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await;
+    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await;
     assert!(resp.is_ok(), "first request should succeed");
     assert_eq!(call_count.load(Ordering::SeqCst), 1, "inner service called once");
 
     let spend_after_first = budget_state.global_spend();
     assert!(spend_after_first > 0.0, "cost should be recorded after first call");
 
-    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await;
+    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await;
     assert!(resp.is_ok(), "cached request should succeed");
     assert_eq!(
         call_count.load(Ordering::SeqCst),
@@ -446,11 +459,9 @@ async fn cache_plus_budget_cache_hit_does_record_cost_again() {
     );
 
     let spend_after_second = budget_state.global_spend();
-    assert!(
-        spend_after_second > spend_after_first,
-        "budget records cost even on cache hits because cached response includes Usage (spend: {} -> {})",
-        spend_after_first,
-        spend_after_second,
+    assert_eq!(
+        spend_after_second, spend_after_first,
+        "a cache hit must not add spend to the budget (spend: {spend_after_first} -> {spend_after_second})",
     );
 }
 
@@ -479,7 +490,7 @@ async fn cache_plus_budget_inner_service_called_once() {
     let mut svc = BudgetLayer::new(budget_config, Arc::clone(&budget_state)).layer(with_cache);
 
     for i in 0..5 {
-        let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await;
+        let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await;
         assert!(resp.is_ok(), "request {i} should succeed");
     }
 
@@ -511,12 +522,12 @@ async fn hooks_plus_cache_hooks_fire_on_cache_hits() {
     let with_cache = CacheLayer::new(cache_config).layer(base);
     let mut svc = HooksLayer::single(Arc::clone(&hook) as Arc<dyn LlmHook>).layer(with_cache);
 
-    svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await.unwrap();
+    svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await.unwrap();
     assert_eq!(hook.on_request_count.load(Ordering::SeqCst), 1);
     assert_eq!(hook.on_response_count.load(Ordering::SeqCst), 1);
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
 
-    svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await.unwrap();
+    svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await.unwrap();
     assert_eq!(
         hook.on_request_count.load(Ordering::SeqCst),
         2,
@@ -551,7 +562,7 @@ async fn budget_hard_enforcement_blocks_second_request() {
     let base = LlmService::new(client);
     let mut svc = BudgetLayer::new(budget_config, Arc::clone(&budget_state)).layer(base);
 
-    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await;
+    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await;
     assert!(
         resp.is_ok(),
         "first request should succeed (cost recorded post-response)"
@@ -559,7 +570,7 @@ async fn budget_hard_enforcement_blocks_second_request() {
     assert!(budget_state.global_spend() > 0.0, "cost should have been recorded");
 
     let err = svc
-        .call(LlmRequest::Chat(chat_req("gpt-4")))
+        .call(LlmRequest::Chat(chat_req("gpt-4o")))
         .await
         .expect_err("second request should be rejected by budget");
     assert!(
@@ -584,7 +595,7 @@ async fn rate_limit_triggers_cooldown_on_transient_error() {
     let mut svc = CooldownLayer::new(Duration::from_secs(60)).layer(base);
 
     let err = svc
-        .call(LlmRequest::Chat(chat_req("gpt-4")))
+        .call(LlmRequest::Chat(chat_req("gpt-4o")))
         .await
         .expect_err("should fail with RateLimited");
     assert!(
@@ -594,7 +605,7 @@ async fn rate_limit_triggers_cooldown_on_transient_error() {
     assert_eq!(inner_call_count.load(Ordering::SeqCst), 1);
 
     let err = svc
-        .call(LlmRequest::Chat(chat_req("gpt-4")))
+        .call(LlmRequest::Chat(chat_req("gpt-4o")))
         .await
         .expect_err("should fail with ServiceUnavailable during cooldown");
     assert!(
@@ -618,14 +629,14 @@ async fn cooldown_expires_and_allows_requests() {
     let mut svc = CooldownLayer::new(Duration::from_millis(0)).layer(base);
 
     let err = svc
-        .call(LlmRequest::Chat(chat_req("gpt-4")))
+        .call(LlmRequest::Chat(chat_req("gpt-4o")))
         .await
         .expect_err("should fail");
     assert!(matches!(err, LiterLlmError::RateLimited { .. }));
     assert_eq!(inner_call_count.load(Ordering::SeqCst), 1);
 
     let err = svc
-        .call(LlmRequest::Chat(chat_req("gpt-4")))
+        .call(LlmRequest::Chat(chat_req("gpt-4o")))
         .await
         .expect_err("should fail with RateLimited, not ServiceUnavailable");
     assert!(
@@ -661,12 +672,12 @@ async fn rate_limit_rpm_triggers_cooldown() {
     let with_rate_limit = ModelRateLimitLayer::new(rate_config).layer(base);
     let mut svc = CooldownLayer::new(Duration::from_secs(60)).layer(with_rate_limit);
 
-    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await;
+    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await;
     assert!(resp.is_ok(), "first request should succeed");
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
 
     let err = svc
-        .call(LlmRequest::Chat(chat_req("gpt-4")))
+        .call(LlmRequest::Chat(chat_req("gpt-4o")))
         .await
         .expect_err("should be rate limited");
     assert!(
@@ -675,7 +686,7 @@ async fn rate_limit_rpm_triggers_cooldown() {
     );
 
     let err = svc
-        .call(LlmRequest::Chat(chat_req("gpt-4")))
+        .call(LlmRequest::Chat(chat_req("gpt-4o")))
         .await
         .expect_err("should be in cooldown");
     assert!(
@@ -710,7 +721,7 @@ async fn hooks_guardrail_rejection_prevents_inner_call() {
         "inner service must NOT be called when hook rejects"
     );
 
-    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await;
+    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await;
     assert!(resp.is_ok(), "clean request should succeed");
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
 }
@@ -747,7 +758,7 @@ async fn full_stack_all_middleware_composed() {
     let with_hooks = HooksLayer::single(Arc::clone(&hook) as Arc<dyn LlmHook>).layer(with_budget);
     let mut svc = TracingLayer.layer(with_hooks);
 
-    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await;
+    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await;
     assert!(resp.is_ok(), "first request should succeed");
     assert_eq!(call_count.load(Ordering::SeqCst), 1, "inner service called");
     assert_eq!(hook.on_request_count.load(Ordering::SeqCst), 1, "hook.on_request fired");
@@ -758,7 +769,7 @@ async fn full_stack_all_middleware_composed() {
     );
     assert!(budget_state.global_spend() > 0.0, "budget recorded cost");
 
-    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await;
+    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await;
     assert!(resp.is_ok(), "cached request should succeed");
     assert_eq!(
         call_count.load(Ordering::SeqCst),
@@ -803,16 +814,16 @@ async fn full_stack_different_models_are_independent() {
     let with_cache = CacheLayer::new(cache_config).layer(base);
     let mut svc = BudgetLayer::new(budget_config, Arc::clone(&budget_state)).layer(with_cache);
 
-    svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await.unwrap();
-    svc.call(LlmRequest::Chat(chat_req("gpt-3.5-turbo"))).await.unwrap();
+    svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await.unwrap();
+    svc.call(LlmRequest::Chat(chat_req("gpt-4o-mini"))).await.unwrap();
     assert_eq!(
         call_count.load(Ordering::SeqCst),
         2,
         "different models should be separate cache entries"
     );
 
-    svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await.unwrap();
-    svc.call(LlmRequest::Chat(chat_req("gpt-3.5-turbo"))).await.unwrap();
+    svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await.unwrap();
+    svc.call(LlmRequest::Chat(chat_req("gpt-4o-mini"))).await.unwrap();
     assert_eq!(
         call_count.load(Ordering::SeqCst),
         2,
@@ -857,7 +868,7 @@ async fn full_stack_hook_rejection_prevents_budget_and_cache() {
     assert_eq!(call_count.load(Ordering::SeqCst), 0, "inner service not called");
     assert_eq!(budget_state.global_spend(), 0.0, "no cost recorded when hook rejects");
 
-    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await;
+    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await;
     assert!(resp.is_ok(), "clean request should succeed through full stack");
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
     assert!(budget_state.global_spend() > 0.0, "cost recorded for clean request");
@@ -892,7 +903,7 @@ async fn rate_limit_cooldown_budget_interaction() {
     let with_cooldown = CooldownLayer::new(Duration::from_secs(60)).layer(with_rate);
     let mut svc = BudgetLayer::new(budget_config, Arc::clone(&budget_state)).layer(with_cooldown);
 
-    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4"))).await;
+    let resp = svc.call(LlmRequest::Chat(chat_req("gpt-4o"))).await;
     assert!(resp.is_ok(), "first request should succeed");
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
 
@@ -900,7 +911,7 @@ async fn rate_limit_cooldown_budget_interaction() {
     assert!(spend_after_success > 0.0, "cost recorded after successful request");
 
     let err = svc
-        .call(LlmRequest::Chat(chat_req("gpt-4")))
+        .call(LlmRequest::Chat(chat_req("gpt-4o")))
         .await
         .expect_err("should be rate limited");
     assert!(
@@ -915,7 +926,7 @@ async fn rate_limit_cooldown_budget_interaction() {
     );
 
     let err = svc
-        .call(LlmRequest::Chat(chat_req("gpt-4")))
+        .call(LlmRequest::Chat(chat_req("gpt-4o")))
         .await
         .expect_err("should be in cooldown");
     assert!(
