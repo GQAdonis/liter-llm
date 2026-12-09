@@ -7,7 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-*Nothing yet.*
+## [2.9.0] - 2026-12-05
+
+### Changed
+
+- alef 0.134.3: a bare `serde_json::Value` field in the Swift bindings is exposed as the Codable `JSONValue` type instead of being omitted, so request and response fields such as `prediction`, `audio`, `web_search_options`, `extra_body` and a JSON-schema `schema` are settable and readable. `ResponseFormat`, `ResponseObject`, `ResponseOutputItem`, `ResponseTool`, `CreateResponseRequest` and `JsonSchemaFormat` are first-class Codable structs/enums, with `ResponseObject.output` typed as `[ResponseOutputItem]`.
+- alef 0.134.4: a `#[serde(flatten)] serde_json::Value` Swift field carries the sibling keys the struct does not name, so `ResponseTool` and `ResponseOutputItem` decode and re-encode the payloads the Rust client actually produces instead of throwing `keyNotFound` for a `config` key.
+- alef 0.134.3: generated PHP bindings decode `#[php_class]` values through `ClassRef<T>` and the PHP crate requires ext-php-rs 0.17, because 0.17 removed the `impl FromZval for &T` the generated vector decoders used.
+- Sync the model catalog from models.dev (#634).
+
+### Removed
+
+- **Breaking:** Intel macOS (`x86_64-apple-darwin`) is no longer built or published. The last x86_64 macOS ONNX Runtime is 1.23.2 and the org moves to ORT 1.24 or newer. The `macosx_15_0_x86_64` Python wheel, the `darwin-x64` npm binding, the `osx-x64` NuGet runtime, the `macos-x86_64` Go native library and the macOS x86_64 CLI archive are gone, the generated Go `cmd/setup` tool and Dart loader refuse an Intel macOS host, and the CLI npm and PyPI proxies fail with a clear error. Apple Silicon (arm64) builds stay.
+
+### Fixed
+
+- Ollama: a tool result resolves its `tool_name` from the most recent assistant turn that used that call id, so a synthetic id reused across turns no longer maps the tool result to the earlier tool (#633).
+- A Gemini model the catalog lists under `google` but not under `google-vertex` is priced from the Google row when requested through the `vertex_ai` or `google-vertex` routing prefix, instead of reporting an unknown cost.
+
+## [2.8.1] - 2026-12-03
+
+### Fixed
+
+- The Go binding's `cmd/setup` strips terminal escape sequences and control bytes from `lib/native-static-libs.txt`
+  before it writes the `#cgo LDFLAGS` file, so `go build` links statically against 2.8.0's archives, whose recorded
+  flags end in a color reset. The publish build records plain flags too, so 2.8.1's archives are clean without
+  relying on the reader.
+- Swift request DTOs decode leniently: the fields whose type has no Swift stored-property form (`prediction`,
+  `audio`, `web_search_options`, `extra_body`, and the same fields on the other request types) stay out of the
+  struct, and a payload that carries them no longer trips a strict decoder that would reject every valid request.
+  The generated binding for these types no longer fails alef's strict-decoder audit either.
+
+### Changed
+
+- alef 0.133.1: the generated bindings take the fixes from alef 0.133.0 — WASM interfaces declare optional struct
+  fields as optional TypeScript properties, Swift free-function forwarders share the Rust shim's exclusion
+  predicate, and Elixir `defstruct` defaults match the flat `NifStruct` map the NIF decodes.
 
 ## [2.8.0] - 2026-12-01
 

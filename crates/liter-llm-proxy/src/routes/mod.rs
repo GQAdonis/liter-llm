@@ -55,8 +55,12 @@ use crate::state::AppState;
 /// `From<LiterLlmError> for ProxyError`) rather than a bespoke error variant,
 /// so a server-side request timeout reports identically to an upstream
 /// client timeout.
-async fn request_timeout_middleware(State(timeout): State<Duration>, request: Request, next: Next) -> Response {
+async fn request_timeout_middleware(State(timeout): State<Duration>, mut request: Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
+    // ~keep A chat handler with an attempt policy links its ledger here, so the receipt
+    // ~keep still reaches the caller when this deadline cancels the handler.
+    let receipt = crate::attempt_policy::ReceiptSlot::default();
+    request.extensions_mut().insert(receipt.clone());
     match tokio::time::timeout(timeout, next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
@@ -65,7 +69,9 @@ async fn request_timeout_middleware(State(timeout): State<Duration>, request: Re
                 timeout_secs = timeout.as_secs(),
                 "request exceeded [server] request_timeout_secs before a response started"
             );
-            ProxyError::from(LiterLlmError::Timeout).into_response()
+            let mut response = ProxyError::from(LiterLlmError::Timeout).into_response();
+            receipt.write_receipt(response.headers_mut());
+            response
         }
     }
 }
@@ -98,6 +104,44 @@ pub(crate) async fn dispatch(
     Ok(svc.call(request).await?)
 }
 
+/// Refuses an attempt policy sent in headers or as a top-level field of a JSON body,
+/// before the handler runs. The body check covers routes whose handler never reads a
+/// body (cancel, GET, DELETE, the realtime handshake), where no strict deserializer
+/// would otherwise see it. A body larger than `body_limit` is not inspected and passes
+/// through unchanged: a handler that ignores its body runs as before, and one that
+/// reads it still answers with its own 413.
+async fn refuse_attempt_policy(State(body_limit): State<usize>, req: Request, next: Next) -> Response {
+    use futures_util::StreamExt;
+
+    if crate::attempt_policy::headers_request_policy(req.headers()) {
+        return crate::attempt_policy::unsupported_here(req.uri().path()).into_response();
+    }
+    let (parts, body) = req.into_parts();
+    let mut stream = body.into_data_stream();
+    let mut buffered: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                return ProxyError::bad_request(format!("failed to read the request body: {error}")).into_response();
+            }
+        };
+        buffered.extend_from_slice(&chunk);
+        if buffered.len() > body_limit {
+            let read = futures_util::stream::once(std::future::ready(Ok::<_, axum::Error>(axum::body::Bytes::from(
+                buffered,
+            ))));
+            let body = axum::body::Body::from_stream(read.chain(stream));
+            return next.run(Request::from_parts(parts, body)).await;
+        }
+    }
+    if crate::attempt_policy::body_requests_policy(&buffered) {
+        return crate::attempt_policy::unsupported_here(parts.uri.path()).into_response();
+    }
+    next.run(Request::from_parts(parts, axum::body::Body::from(buffered)))
+        .await
+}
+
 // ~keep Wildcard CORS must not expose Authorization or it permits credentialed requests.
 fn build_cors_layer(cors_origins: &[String]) -> Option<CorsLayer> {
     if cors_origins.is_empty() {
@@ -127,9 +171,12 @@ pub fn build_router(state: AppState) -> Router {
     let cfg_snapshot = state.config.load();
 
     let request_timeout = Duration::from_secs(cfg_snapshot.server.request_timeout_secs);
+    let body_limit = cfg_snapshot.server.body_limit_bytes;
 
-    let unary_v1_routes = Router::new()
-        .route("/v1/chat/completions", post(chat::chat_completions))
+    // ~keep Only chat completions enforce attempt policies; every other route refuses one
+    // ~keep before any upstream request rather than silently ignoring it.
+    let chat_routes = Router::new().route("/v1/chat/completions", post(chat::chat_completions));
+    let policy_free_routes = Router::new()
         .route("/v1/embeddings", post(embeddings::create_embedding))
         .route("/v1/models", get(models::list_models))
         .route("/v1/images/generations", post(images::create_image))
@@ -151,16 +198,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/responses", post(responses::create_response))
         .route("/v1/responses/{response_id}", get(responses::retrieve_response))
         .route("/v1/responses/{response_id}/cancel", post(responses::cancel_response))
-        .layer(middleware::from_fn_with_state(
-            request_timeout,
-            request_timeout_middleware,
-        ));
+        .layer(middleware::from_fn_with_state(body_limit, refuse_attempt_policy));
+    let unary_v1_routes =
+        Router::new()
+            .merge(chat_routes)
+            .merge(policy_free_routes)
+            .layer(middleware::from_fn_with_state(
+                request_timeout,
+                request_timeout_middleware,
+            ));
 
     // ~keep `/v1/realtime` is a long-lived WebSocket upgrade, split out of
     // ~keep `unary_v1_routes` so the request timeout above never applies to
     // ~keep it — see the module docs on `realtime_websocket` for the
     // ~keep rpm/budget enforcement that route gets instead.
-    let realtime_routes = Router::new().route("/v1/realtime", get(realtime::realtime_websocket));
+    let realtime_routes = Router::new()
+        .route("/v1/realtime", get(realtime::realtime_websocket))
+        .layer(middleware::from_fn_with_state(body_limit, refuse_attempt_policy));
 
     let v1_routes = Router::new()
         .merge(unary_v1_routes)

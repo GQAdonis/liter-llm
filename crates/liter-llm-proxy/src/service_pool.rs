@@ -23,6 +23,9 @@ use liter_llm::tower::{
 };
 use liter_llm::types::Usage;
 
+use liter_llm::{HttpTransport, default_http_transport};
+
+use crate::attempt_policy::{AttemptGate, AttemptLimits, CountingTransport};
 use crate::auth::KeyContext;
 use crate::config::{ClassifierConfig, KeywordRuleConfig, ModelEntry, ProxyConfig, RoutingConfig, VirtualKeyConfig};
 use crate::error::ProxyError;
@@ -214,6 +217,8 @@ pub struct ServicePool {
     ///
     /// [`AppState`]: crate::state::AppState
     guardrails: Arc<GuardrailRegistry>,
+    /// Model name -> what an attempt policy may ask for in that group.
+    attempt_limits: HashMap<String, AttemptLimits>,
 }
 
 // ~keep SAFETY: `SyncBoxService` wraps a `Mutex<BoxCloneService>` which is `Send + Sync`.
@@ -348,6 +353,7 @@ impl ServicePool {
 
         let mut services = HashMap::new();
         let mut clients = HashMap::new();
+        let mut attempt_limits = HashMap::new();
         let mut default_client: Option<Arc<DefaultClient>> = None;
 
         for (name, entries) in &grouped {
@@ -366,6 +372,14 @@ impl ServicePool {
 
             services.insert(name.clone(), SyncBoxService { inner: Mutex::new(svc) });
             clients.insert(name.clone(), client_arc);
+            attempt_limits.insert(
+                name.clone(),
+                AttemptLimits::new(
+                    config.general.max_retries,
+                    reachable_deployments(&routing_strategy, entries.len()),
+                    client_factory.is_none(),
+                ),
+            );
         }
 
         Ok(Self {
@@ -377,7 +391,20 @@ impl ServicePool {
             default_budget_ledger,
             budget_state,
             guardrails,
+            attempt_limits,
         })
+    }
+
+    /// What an attempt policy may ask for on `model`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProxyError::not_found` if no model with that name exists.
+    pub fn attempt_limits(&self, model: &str) -> Result<AttemptLimits, ProxyError> {
+        self.attempt_limits
+            .get(model)
+            .copied()
+            .ok_or_else(|| ProxyError::not_found(format!("model '{model}' not found")))
     }
 
     /// The guardrail set enforced by every model's Tower stack in this pool.
@@ -621,7 +648,11 @@ fn build_base_service(
 ) -> Result<(Bcs, Arc<DefaultClient>), String> {
     if entries.len() == 1 {
         let client_arc = Arc::new(build_client(entries[0], config, client_factory)?);
-        let base = deployment_service(Arc::clone(&client_arc), entries[0].provider_model.clone());
+        let base = deployment_service(
+            Arc::clone(&client_arc),
+            entries[0].provider_model.clone(),
+            config.general.max_retries,
+        );
         return Ok((base, client_arc));
     }
 
@@ -632,7 +663,11 @@ fn build_base_service(
         if first_client.is_none() {
             first_client = Some(Arc::clone(&client_arc));
         }
-        deployments.push(deployment_service(client_arc, entry.provider_model.clone()));
+        deployments.push(deployment_service(
+            client_arc,
+            entry.provider_model.clone(),
+            config.general.max_retries,
+        ));
     }
     let deployment_models = deployment_model_ids(entries);
 
@@ -645,10 +680,21 @@ fn build_base_service(
     Ok((base, client_arc))
 }
 
-fn deployment_service(client: Arc<DefaultClient>, provider_model: String) -> Bcs {
-    tower::util::BoxCloneService::new(
+/// How many of a group's `deployments` one request can reach: every deployment for the
+/// strategies that walk the group on failure, one for the strategies that pick one.
+fn reachable_deployments(strategy: &RoutingStrategy, deployments: usize) -> usize {
+    match strategy {
+        RoutingStrategy::Fallback | RoutingStrategy::CostBased => deployments,
+        _ => 1,
+    }
+}
+
+fn deployment_service(client: Arc<DefaultClient>, provider_model: String, configured_retries: u32) -> Bcs {
+    let service = tower::util::BoxCloneService::new(
         LlmService::new_from_arc(client).map_request(move |request| with_configured_model(request, &provider_model)),
-    )
+    );
+    // ~keep Every deployment is gated, single or pooled, so a policy request takes one code path.
+    tower::util::BoxCloneService::new(AttemptGate::new(service, configured_retries))
 }
 
 fn with_configured_model(mut request: LlmRequest, model: &str) -> LlmRequest {
@@ -828,6 +874,13 @@ fn build_client(
         return factory(entry, config);
     }
 
+    let client = with_counting_transport(|| model_client_builder(entry, config))
+        .and_then(|config| build_request_authenticated_client(config, &entry.provider_model));
+    client.map_err(|e| format!("failed to build client for model '{}': {e}", entry.name))
+}
+
+/// The client settings for one `[[models]]` entry.
+fn model_client_builder(entry: &ModelEntry, config: &ProxyConfig) -> ClientConfigBuilder {
     let api_key = entry.api_key.as_deref().unwrap_or("");
 
     let mut builder = ClientConfigBuilder::new(api_key);
@@ -838,10 +891,17 @@ fn build_client(
 
     let timeout_secs = entry.timeout_secs.unwrap_or(config.general.default_timeout_secs);
     builder = builder.timeout(Duration::from_secs(timeout_secs));
-    builder = builder.max_retries(config.general.max_retries);
+    builder.max_retries(config.general.max_retries)
+}
 
-    let client = build_request_authenticated_client(builder.build(), &entry.provider_model);
-    client.map_err(|e| format!("failed to build client for model '{}': {e}", entry.name))
+/// Build the client config `settings` describes, with the transports the client would
+/// build for itself wrapped in a [`CountingTransport`], so attempt-policy requests are
+/// counted and bounded. Requests without a policy pass through it unchanged.
+fn with_counting_transport(settings: impl Fn() -> ClientConfigBuilder) -> Result<ClientConfig, LiterLlmError> {
+    let plain = settings().build();
+    let unary: Arc<dyn HttpTransport> = Arc::new(CountingTransport::new(default_http_transport(&plain)?));
+    let stream: Arc<dyn HttpTransport> = Arc::new(CountingTransport::new(default_http_transport(&plain)?));
+    Ok(settings().http_transport(unary).http_stream_transport(stream).build())
 }
 
 fn build_request_authenticated_client(mut config: ClientConfig, model: &str) -> Result<DefaultClient, LiterLlmError> {
