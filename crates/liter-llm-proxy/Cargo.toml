@@ -58,7 +58,7 @@ arc-swap = { workspace = true }
 
 aws-config = { workspace = true, optional = true }
 aws-sdk-secretsmanager = { workspace = true, optional = true }
-axum = { workspace = true }
+axum = { workspace = true, features = ["multipart"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
 dashmap = { workspace = true }
@@ -66,7 +66,7 @@ etcd-client = { workspace = true, optional = true }
 futures-util = { workspace = true }
 http = { workspace = true }
 jiff = { workspace = true, optional = true }
-liter-llm = { path = "../liter-llm", version = "2.9.0", features = ["native-http", "tower"] }
+liter-llm = { path = "../liter-llm", version = "3.0.0", features = ["native-http", "tower"] }
 notify = { workspace = true }
 opendal = { workspace = true }
 

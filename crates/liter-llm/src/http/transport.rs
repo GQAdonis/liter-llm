@@ -380,16 +380,6 @@ pub struct TransportConfig {
     /// always re-resolve on each request.
     pub dns_cache_ttl: Option<Duration>,
 
-    /// Enable HTTP/3 (h3-quinn) support when the feature flag is active.
-    ///
-    /// When true and the `http3` feature is enabled, the client negotiates
-    /// HTTP/3 during connection establishment if available. No effect when
-    /// the feature is disabled; silently ignored.
-    ///
-    /// Default: false.
-    #[cfg(feature = "http3")]
-    pub enable_http3: bool,
-
     /// Ignore ambient proxy settings (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
     /// and the system proxy configuration).
     ///
@@ -418,8 +408,6 @@ impl Default for TransportConfig {
             tcp_keepalive: Some(Duration::from_secs(60)),
             http2_prior_knowledge: false,
             dns_cache_ttl: Some(Duration::from_secs(30)),
-            #[cfg(feature = "http3")]
-            enable_http3: false,
             disable_proxies: false,
             disable_redirects: false,
         }
@@ -462,13 +450,6 @@ impl TransportConfig {
         self
     }
 
-    /// Enable or disable HTTP/3 (when feature is active).
-    #[cfg(feature = "http3")]
-    pub fn with_http3(mut self, enabled: bool) -> Self {
-        self.enable_http3 = enabled;
-        self
-    }
-
     /// Ignore (or honor) ambient proxy settings from the environment.
     pub fn with_proxies_disabled(mut self, disabled: bool) -> Self {
         self.disable_proxies = disabled;
@@ -499,7 +480,6 @@ impl TransportConfig {
     /// | `tcp_keepalive` | `.tcp_keepalive(t)` |
     /// | `http2_prior_knowledge` | `.http2_prior_knowledge()` (when `true`) |
     /// | `dns_cache_ttl` | `.dns_resolver(...)` during native client construction |
-    /// | `enable_http3` | `.http3_prior_knowledge()` (when `true` and `http3` feature is on) |
     /// | `disable_proxies` | `.no_proxy()` (when `true`) |
     /// | `disable_redirects` | `.redirect(Policy::none())` (when `true`) |
     ///
@@ -529,16 +509,11 @@ impl TransportConfig {
             builder
         };
 
-        let builder = if self.disable_redirects {
+        if self.disable_redirects {
             builder.redirect(reqwest::redirect::Policy::none())
         } else {
             builder
-        };
-
-        #[cfg(feature = "http3")]
-        let _ = self.enable_http3;
-
-        builder
+        }
     }
 }
 
@@ -589,8 +564,6 @@ mod tests {
         assert_eq!(cfg.tcp_keepalive, Some(Duration::from_secs(60)));
         assert!(!cfg.http2_prior_knowledge);
         assert_eq!(cfg.dns_cache_ttl, Some(Duration::from_secs(30)));
-        #[cfg(feature = "http3")]
-        assert!(!cfg.enable_http3);
         assert!(!cfg.disable_proxies);
     }
 
@@ -626,13 +599,6 @@ mod tests {
     fn test_disable_dns_cache() {
         let cfg = TransportConfig::new().with_dns_cache_ttl(None);
         assert_eq!(cfg.dns_cache_ttl, None);
-    }
-
-    #[cfg(feature = "http3")]
-    #[test]
-    fn test_http3_flag() {
-        let cfg = TransportConfig::new().with_http3(true);
-        assert!(cfg.enable_http3);
     }
 
     /// Verify that `apply_to_builder` actually produces a buildable reqwest

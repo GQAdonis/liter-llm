@@ -129,8 +129,22 @@ impl Provider for CohereProvider {
 
         if let Some(obj) = body.as_object_mut() {
             obj.remove("stream_options");
-            if let Some(top_p) = obj.remove("top_p") {
+            if let Some(top_p) = super::take_renamed_field(obj, "top_p") {
                 obj.insert("p".to_owned(), top_p);
+            }
+            // Cohere v2 names this `max_tokens`. An explicit `max_tokens` is kept.
+            if let Some(v) = super::take_renamed_field(obj, "max_completion_tokens") {
+                obj.entry("max_tokens").or_insert(v);
+            }
+            // Cohere's v2 `/chat` names the stop parameter `stop_sequences` (an array);
+            // a verbatim `stop` is not a recognised field and is silently ignored.
+            if let Some(stop) = super::take_renamed_field(obj, "stop") {
+                let sequences = match stop {
+                    Value::String(s) => Value::Array(vec![Value::String(s)]),
+                    arr @ Value::Array(_) => arr,
+                    _ => Value::Array(Vec::new()),
+                };
+                obj.insert("stop_sequences".to_owned(), sequences);
             }
         }
         Ok(())
@@ -619,7 +633,7 @@ fn cohere_message_end_chunk(event: &Value) -> ChatCompletionChunk {
 
 fn normalize_cohere_response_finish_reason(body: &Value) -> &str {
     match body.get("finish_reason").and_then(Value::as_str).unwrap_or("COMPLETE") {
-        "COMPLETE" => "stop",
+        "COMPLETE" | "STOP_SEQUENCE" => "stop",
         "MAX_TOKENS" => "length",
         "TOOL_CALL" => "tool_calls",
         other => other,
@@ -651,7 +665,7 @@ fn cohere_stream_chunk(
 /// Map Cohere finish reason strings to OpenAI-compatible `FinishReason`.
 fn map_cohere_finish_reason(reason: &str) -> FinishReason {
     match reason {
-        "COMPLETE" => FinishReason::Stop,
+        "COMPLETE" | "STOP_SEQUENCE" => FinishReason::Stop,
         "MAX_TOKENS" => FinishReason::Length,
         "TOOL_CALL" => FinishReason::ToolCalls,
         _ => FinishReason::Other,
@@ -880,10 +894,74 @@ mod tests {
         assert!(err.to_string().contains("image_url"), "got: {err}");
     }
 
+    #[test]
+    fn transform_request_renames_max_completion_tokens_to_max_tokens() {
+        let provider = CohereProvider;
+        let mut body = json!({
+            "model": "command-r-plus",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 64
+        });
+        provider.transform_request(&mut body).expect("transform should succeed");
+        assert_eq!(body["max_tokens"], 64);
+        assert!(body.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn transform_request_keeps_explicit_max_tokens() {
+        let provider = CohereProvider;
+        let mut body = json!({"model": "m", "messages": [], "max_tokens": 5, "max_completion_tokens": 9});
+        provider.transform_request(&mut body).expect("transform should succeed");
+        assert_eq!(body["max_tokens"], 5);
+        assert!(body.get("max_completion_tokens").is_none());
+    }
+
     // ~keep Cohere's v2 `/chat` endpoint has no `top_p` field; its nucleus-sampling
     // parameter is named `p` (min 0.01, max 0.99), verified against
     // docs.cohere.com/reference/chat. Forwarding `top_p` verbatim meant the value was
     // silently dropped, never reaching Cohere as a recognised field at any value.
+
+    #[test]
+    fn transform_request_renames_stop_to_stop_sequences() {
+        // Delete the `obj.remove("stop")` block in `CohereProvider::transform_request`
+        // to make this fail: `stop` would be forwarded verbatim and Cohere ignores it.
+        let provider = CohereProvider;
+        let mut body = json!({
+            "model": "command-r-plus",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stop": "END"
+        });
+        provider.transform_request(&mut body).expect("transform should succeed");
+        assert_eq!(body["stop_sequences"], json!(["END"]));
+        assert!(body.get("stop").is_none());
+
+        let mut body = json!({
+            "model": "command-r-plus",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stop": ["a", "b"]
+        });
+        provider.transform_request(&mut body).expect("transform should succeed");
+        assert_eq!(body["stop_sequences"], json!(["a", "b"]));
+        assert!(body.get("stop").is_none());
+    }
+
+    #[test]
+    fn transform_request_lets_extra_body_override_a_renamed_field() {
+        let provider = CohereProvider;
+        let mut body = json!({
+            "model": "command-r-plus",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stop": "END",
+            "top_p": 0.5,
+            "extra_body": {"stop": "FINISH", "top_p": 0.8}
+        });
+        provider.transform_request(&mut body).expect("transform should succeed");
+        assert_eq!(body["stop_sequences"], json!(["FINISH"]));
+        assert_eq!(body["p"], 0.8);
+        assert!(body.get("stop").is_none());
+        assert!(body["extra_body"].get("stop").is_none());
+        assert!(body["extra_body"].get("top_p").is_none());
+    }
 
     #[test]
     fn transform_request_renames_top_p_to_cohere_p() {
@@ -1022,6 +1100,7 @@ mod tests {
             ("COMPLETE", "stop"),
             ("MAX_TOKENS", "length"),
             ("TOOL_CALL", "tool_calls"),
+            ("STOP_SEQUENCE", "stop"),
         ] {
             let mut body = real_cohere_response(raw, json!([{"type": "text", "text": "hi"}]));
             provider
@@ -1432,9 +1511,21 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_stream_event_message_end_unknown_finish_reason() {
+    fn test_parse_stream_event_message_end_stop_sequence_maps_to_stop() {
         let provider = CohereProvider;
         let event = r#"{"delta":{"finish_reason":"STOP_SEQUENCE"},"type":"message-end"}"#;
+        let chunk = provider
+            .parse_stream_event(event)
+            .expect("should parse")
+            .expect("should return Some");
+
+        assert_eq!(chunk.choices[0].finish_reason, Some(FinishReason::Stop));
+    }
+
+    #[test]
+    fn test_parse_stream_event_message_end_unknown_finish_reason() {
+        let provider = CohereProvider;
+        let event = r#"{"delta":{"finish_reason":"SOMETHING_NEW"},"type":"message-end"}"#;
         let chunk = provider
             .parse_stream_event(event)
             .expect("should parse")
