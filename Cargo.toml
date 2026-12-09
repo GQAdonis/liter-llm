@@ -173,3 +173,8 @@ strip = false
 [profile.dev]
 opt-level = 0
 debug = true
+
+[patch.crates-io]
+indicatif = { path = "vendor/patches/indicatif-0.17.11" }
+tokenizers = { path = "vendor/patches/tokenizers-0.23.2" }
+cel-interpreter = { path = "vendor/patches/cel-interpreter-0.10.0" }

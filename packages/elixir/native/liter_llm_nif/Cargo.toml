@@ -59,3 +59,7 @@ print_stdout = "deny"
 
 [lints.cargo]
 unused_dependencies = "allow"
+
+[patch.crates-io]
+indicatif = { path = "../../../../vendor/patches/indicatif-0.17.11" }
+tokenizers = { path = "../../../../vendor/patches/tokenizers-0.23.2" }
