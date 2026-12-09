@@ -7,13 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.9.0] - 2026-12-05
+### Fixed
+
+- Cohere and Mistral: a request that sets `top_p`, `stop`, `max_completion_tokens` or `seed` alongside the same key
+  in `extra_body` now lets the `extra_body` value win, as documented, instead of renaming the top-level value and
+  sending the raw `extra_body` key beside it.
+- S3 cache: the opendal dependency enables `reqsign-rustcrypto`, so S3 request signing works on hosts without another
+  reqsign provider (macOS and arm runners) instead of failing every write with `ConfigInvalid`.
+- Java: the publish workflow stages natives under `linux-x86_64`, `linux-aarch64`, `macos-arm64` and
+  `windows-x86_64`, the paths `NativeLib` resolves, and verifies them inside the packaged jar.
 
 ### Changed
 
+- Python e2e: the stub test compares the `_internal_bindings` reply class the stub describes, not the public
+  `options.py` dataclass that deliberately omits ownership-only `into_*` methods.
+
+## [3.0.0] - 2026-12-08
+
+The bounded breaking set from [ADR-0008](adrs/0008-scope-the-3-0-0-breaking-set.md). Binding regeneration and the
+generated e2e suites follow in their own pass.
+
+### Changed
+
+- **Breaking:** `LiterLlmError` is `Clone`. `Serialization` is `Serialization { message: String }` instead of a
+  `serde_json::Error` tuple variant, so `serde_json`'s pre-1.0 error type no longer appears in the public API. The
+  hand-written `to_singleflight_error` and `map_message` mappers are gone: errors are cloned, and the one message
+  rewrite lives with its caller. The documented `error_code() -> u16` accessor now exists.
+- **Breaking:** `LlmConfig` is the only JSON/TOML-facing client configuration. `FileConfig` and its `File*` sections are
+  removed. `create_client_from_json` routes through `LlmConfig`, so a JSON config builds a per-client
+  `ProviderRegistry` instead of writing the process-wide one, and two JSON-created clients no longer overwrite each
+  other's providers. `LlmConfig` accepts `model_hint`, `max_response_bytes`, `blocked_networks`, `bedrock` and
+  `load_env`, and accepts `extra_headers` as an alias for `headers`.
+- **Breaking:** one definition of `LlmClient`, `FileClient`, `BatchClient`, `ResponseClient`, `BoxFuture` and
+  `BoxStream` now serves native and wasm targets, behind a `MaybeSendSync` supertrait (`Send + Sync` natively, blanket
+  on wasm) instead of duplicated trait definitions.
+- The text accessors borrow: `UserContent::as_text`, `AssistantContent::as_text` and `AssistantMessage::text` return
+  `Cow<'_, str>` with `into_text` for ownership; `output_images` and `output_audio` return iterators of references with
+  `into_output_images` and `into_output_audio` owner equivalents. `Display` no longer allocates a third copy.
+- `PreparedRequest` computes the dynamic headers while the JSON body tree is alive and drops the tree; only `_raw`
+  calls keep it for their return value.
+- **Breaking:** `realtime::ContentPart` is `RealtimeContentPart`, exported at the crate root under that name so it
+  never shadows `types::ContentPart`.
+- **Breaking:** the CLI's `api` subcommand is `serve` (`api` remains a clap alias), and `--host`/`--port` are optional
+  so a config file's `[server] host`/`port` is no longer overwritten by clap defaults.
+- **Breaking:** the Go module path is `github.com/xberg-io/liter-llm/packages/go/v3`. Go's semantic import
+  versioning requires the suffix to match the major version, so `go get` and every import move from `/v2`.
+- Dependencies: `jsonschema` 0.64 → 0.65, `opendal` 0.59 → 0.60, `tikv-jemallocator` 0.7 → 0.8 and `ext-php-rs`
+  0.17.0 → 0.17.2, and every workspace dependency refreshed to its latest compatible release (`cargo upgrade
+  --incompatible`).
+
+### Removed
+
+- **Breaking:** the `streaming` module (`IngressStream`, `StreamPipeline`, `EgressStream`, `ChunkMiddleware`) and its
+  `CancellationToken` re-export; the no-op `http3` feature and `TransportConfig::enable_http3`; the `lite` feature
+  (identical to `default`); the `vertex-adc` alias; the deprecated `guardrail::registry::{register, clear,
+  run_stage}`; `provider::complex_provider_names()`; and `ClientConfigBuilder::{http_client, http_stream_client}`.
+- **Breaking:** the legacy `function_call` surface: `Message::Function`, `FunctionMessage`,
+  `AssistantMessage::function_call`, `StreamDelta::function_call` and `FinishReason::FunctionCall`. A retired wire
+  field is ignored, and `"function_call"` falls through to `FinishReason::Other`.
+
+### Fixed
+
+- A `no-default-features` build compiles: `LlmConfig` rejects a zero `max_response_bytes` inline instead of routing
+  through the HTTP-gated `validate_response_limit` helper.
+
+## [2.9.0] - 2026-12-06
+
+### Changed
+
+- alef 0.134.12: the Ruby bindings release the GVL around every core call, so a `chat_async`, `embed_async` or other blocking call no longer stalls every other Ruby thread. A blocking call that returns a borrow of its receiver keeps the GVL, since that lifetime cannot cross the release boundary. The generated Python sync class methods release the GIL the same way, Elixir opaque sync methods run on the dirty CPU scheduler instead of a BEAM scheduler thread, and sync Node entry points gain additive `*Async` variants that run on the libuv thread pool instead of the JS thread.
 - alef 0.134.3: a bare `serde_json::Value` field in the Swift bindings is exposed as the Codable `JSONValue` type instead of being omitted, so request and response fields such as `prediction`, `audio`, `web_search_options`, `extra_body` and a JSON-schema `schema` are settable and readable. `ResponseFormat`, `ResponseObject`, `ResponseOutputItem`, `ResponseTool`, `CreateResponseRequest` and `JsonSchemaFormat` are first-class Codable structs/enums, with `ResponseObject.output` typed as `[ResponseOutputItem]`.
 - alef 0.134.4: a `#[serde(flatten)] serde_json::Value` Swift field carries the sibling keys the struct does not name, so `ResponseTool` and `ResponseOutputItem` decode and re-encode the payloads the Rust client actually produces instead of throwing `keyNotFound` for a `config` key.
 - alef 0.134.3: generated PHP bindings decode `#[php_class]` values through `ClassRef<T>` and the PHP crate requires ext-php-rs 0.17, because 0.17 removed the `impl FromZval for &T` the generated vector decoders used.
+- alef 0.134.15: a Ruby `chat_stream` and its `next_chunk` polls release the GVL while they wait, so only the yield to the block holds it and a slow stream no longer stalls every other Ruby thread.
+- alef 0.134.16: a sync visitor callback invoked from a Ruby thread that released the GVL re-acquires it on that same thread instead of serialising through one background dispatcher, which preserves `Thread.current` and lets concurrent callbacks run.
+- alef 0.134.17: a Ruby options-field visitor bridge releases the GVL around its core call and re-acquires it per callback, so a conversion with a visitor no longer holds the GVL for its whole duration; generated Python DTO methods and zero-argument static methods now detach their core call, so the injected `py` handle is used and `clippy::redundant_closure` no longer fires.
 - Sync the model catalog from models.dev (#634).
 
 ### Removed

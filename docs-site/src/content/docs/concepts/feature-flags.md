@@ -14,7 +14,6 @@ Liter-llm uses Cargo feature flags to keep the default binary small and avoid pu
 | `tracing`       | no      | `TracingLayer`, `#[instrument]` spans on HTTP and SSE functions                                                                                                              | `tracing`                                                       |
 | `tower`         | no      | Full Tower middleware stack: `LlmService`, `TracingLayer`, `FallbackLayer`, `Router`, and all other layers                                                                   | `tower`, `tower-http`, `dashmap`, `futures-util`, and `tracing` |
 | `otel`          | no      | Re-exports `tracing_opentelemetry` and `opentelemetry` at `liter_llm::tower::tracing::otel` so callers can build an OTEL pipeline without a direct dependency                | `tracing-opentelemetry`, `opentelemetry`                        |
-| `http3`         | no      | Enables reqwest HTTP/3 negotiation for native clients. Requires `native-http`.                                                                                              | reqwest HTTP/3 stack                                            |
 | `bedrock`       | no      | AWS SigV4 signing in `BedrockProvider`. Without it the provider still routes `bedrock/` model names and authenticates with `AWS_BEARER_TOKEN_BEDROCK`, but cannot sign.      | `aws-sigv4`, `aws-credential-types`                             |
 | `azure-auth`    | no      | Azure credential providers: client credentials, managed identity, workload identity, and certificate assertions for Azure OpenAI                                                                                | `pem`, `ring`, `sha1` beyond `native-http`                       |
 | `vertex-auth`   | no      | `VertexOAuthCredentialProvider` (service-account JWT flow for Vertex AI)                                                                                                     | `jsonwebtoken`                                                  |
@@ -24,7 +23,6 @@ Liter-llm uses Cargo feature flags to keep the default binary small and avoid pu
 | `tokenizer`     | no      | `count_tokens()` and `count_request_tokens()` via HuggingFace tokenizers. Downloads tokenizer files from HuggingFace Hub on first use and caches them in-process.            | `tokenizers`                                                    |
 | `opendal-cache` | no      | Distributed cache backend via OpenDAL (S3, GCS, Azure Blob, Redis, filesystem). Requires `tower`.                                                                            | `opendal`                                                       |
 | `guardrail-cel` | no      | CEL policy DSL for `guardrail::cel::CelGuardrail`.                                                                                                                          | `cel-interpreter`                                               |
-| `lite`          | no      | Alias for the native HTTP client without Tower, OpenDAL, or tokenizer dependencies.                                                                                          | `native-http`                                                   |
 | `full`          | no      | All core features: `tower`, `tracing`, `otel`, `bedrock`, auth providers, `tokenizer`, and `opendal-cache`.                                                                  | All optional core dependencies                                  |
 
 The proxy crate adds three server-side feature flags:
@@ -44,7 +42,7 @@ The proxy crate adds three server-side feature flags:
 | GenAI metrics | <span class="version-badge">Available by v1.6</span> | `tower::metrics` with `otel` |
 | Dynamic router and discovery | <span class="version-badge">Available by v1.6</span> | `tower::router::{DynamicRouter, StaticDiscover}` |
 | Transport config | <span class="version-badge">Available by v1.6</span> | `http::transport::TransportConfig`, re-exported at crate root |
-| Graceful shutdown | <span class="version-badge">Available by v1.6</span> | `liter_llm_proxy::shutdown`, wired into `liter-llm api` |
+| Graceful shutdown | <span class="version-badge">Available by v1.6</span> | `liter_llm_proxy::shutdown`, wired into `liter-llm serve` |
 | `/healthz` and `/readyz` | <span class="version-badge">Available by v1.6</span> | Proxy liveness and readiness endpoints |
 | Stream/body bounds | <span class="version-badge">Available by v1.6</span> | `util::bounds` guard constants and `check_bound()` |
 | Cache key strategies | <span class="version-badge">Available by v1.6</span> | `tower::cache_key::{ExactHashStrategy, SystemPromptAwareStrategy, TenantScopedStrategy}` |
@@ -59,7 +57,7 @@ The proxy crate adds three server-side feature flags:
 | Realtime proxying | <span class="version-badge">Available by v1.6</span> | `GET /v1/realtime` WebSocket proxy |
 | Secret backends | <span class="version-badge">Available by v1.6</span> | `env://`, `aws://`, and `vault://` secret managers |
 | Credential rotation warnings | <span class="version-badge">Available by v1.6</span> | `SecretMetadata::expires_at` warnings and OTel gauge |
-| Config hot reload | <span class="version-badge">Available by v1.6</span> | `liter-llm api --watch` with file or etcd providers |
+| Config hot reload | <span class="version-badge">Available by v1.6</span> | `liter-llm serve --watch` with file or etcd providers |
 
 ## Usage
 
@@ -87,7 +85,6 @@ Some flags imply others:
 tower   → tracing
 otel    → tracing
 bedrock → native-http
-http3   → native-http
 azure-auth  → native-http
 vertex-auth → native-http
 bedrock-auth → native-http
@@ -95,8 +92,7 @@ bedrock-credentials → bedrock, bedrock-auth
 copilot-auth → native-http
 opendal-cache → tower
 guardrail-cel → cel-interpreter
-lite → native-http
-full → native-http, tower, tracing, otel, bedrock, tokenizer, azure-auth, vertex-auth, vertex-adc, bedrock-auth, bedrock-credentials, copilot-auth, opendal-cache
+full → native-http, tower, tracing, otel, bedrock, tokenizer, azure-auth, vertex-auth, bedrock-auth, bedrock-credentials, copilot-auth, opendal-cache
 ```
 
 `native-http` is in `default`. Disable it with `default-features = false` when compiling for WebAssembly. The WASM binding uses the browser `fetch` API instead.

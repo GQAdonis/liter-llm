@@ -183,7 +183,6 @@ mod serde_tests {
                 },
             }]),
             refusal: None,
-            function_call: None,
             reasoning_content: None,
             thinking_blocks: None,
             ..Default::default()
@@ -282,29 +281,12 @@ mod serde_tests {
     }
 
     #[test]
-    fn function_message_round_trip() {
-        let msg = Message::Function(FunctionMessage {
-            content: r#"{"temperature": 72}"#.into(),
-            name: "get_weather".into(),
-        });
-        let json = serde_json::to_string(&msg).expect("serialization should not fail");
-        assert!(json.contains("\"role\":\"function\""));
-        let parsed: Message = serde_json::from_str(&json).expect("deserialization should not fail");
-        if let Message::Function(f) = parsed {
-            assert_eq!(f.name, "get_weather");
-        } else {
-            panic!("expected function message");
-        }
-    }
-
-    #[test]
     fn assistant_message_with_refusal() {
         let msg = Message::Assistant(AssistantMessage {
             content: None,
             name: None,
             tool_calls: None,
             refusal: Some("I cannot help with that.".into()),
-            function_call: None,
             reasoning_content: None,
             thinking_blocks: None,
             ..Default::default()
@@ -317,15 +299,6 @@ mod serde_tests {
         } else {
             panic!("expected assistant message");
         }
-    }
-
-    #[test]
-    fn finish_reason_function_call_serde() {
-        let reason = FinishReason::FunctionCall;
-        let json = serde_json::to_string(&reason).expect("serialization should not fail");
-        assert_eq!(json, "\"function_call\"");
-        let parsed: FinishReason = serde_json::from_str(&json).expect("deserialization should not fail");
-        assert_eq!(parsed, FinishReason::FunctionCall);
     }
 
     #[test]
@@ -605,7 +578,6 @@ mod serde_tests {
             name: None,
             tool_calls: None,
             refusal: None,
-            function_call: None,
             reasoning_content: None,
             thinking_blocks: None,
             ..Default::default()
@@ -1484,7 +1456,7 @@ mod provider_tests {
 
 #[cfg(test)]
 mod error_tests {
-    use crate::error::LiterLlmError;
+    use crate::error::{LiterLlmError, UpstreamError};
 
     #[test]
     fn error_from_401() {
@@ -1905,6 +1877,58 @@ mod error_tests {
         assert!(codes.iter().all(|c| *c >= 100), "codes 0-4 are reserved by alef");
         let unique: std::collections::BTreeSet<_> = codes.iter().collect();
         assert_eq!(unique.len(), codes.len(), "error codes must be unique");
+    }
+
+    #[test]
+    fn error_code_matches_the_alef_domain_codes() {
+        assert_eq!(LiterLlmError::Timeout.error_code(), 108);
+        assert_eq!(LiterLlmError::Network { message: String::new() }.error_code(), 109);
+        assert_eq!(LiterLlmError::Serialization { message: "bad".into() }.error_code(), 113);
+        assert_eq!(
+            LiterLlmError::InternalError { message: String::new() }.error_code(),
+            116
+        );
+        assert_eq!(
+            LiterLlmError::ProviderQuotaExceeded {
+                message: String::new(),
+                status: 429,
+                upstream: None
+            }
+            .error_code(),
+            120
+        );
+    }
+
+    #[test]
+    fn error_clone_preserves_display_status_and_upstream_detail() {
+        let err = LiterLlmError::RateLimited {
+            message: "slow down".into(),
+            retry_after: Some(std::time::Duration::from_secs(3)),
+            upstream: Some(Box::new(UpstreamError {
+                provider: Some("openai".into()),
+                status: 429,
+                code: Some("rate_limit_exceeded".into()),
+                ..UpstreamError::default()
+            })),
+        };
+        let clone = err.clone();
+        assert_eq!(clone.to_string(), err.to_string());
+        assert_eq!(clone.status_code(), err.status_code());
+        assert_eq!(clone.error_code(), err.error_code());
+        assert_eq!(clone.retry_after(), Some(std::time::Duration::from_secs(3)));
+        assert_eq!(
+            clone.upstream().and_then(|u| u.code.as_deref()),
+            Some("rate_limit_exceeded")
+        );
+    }
+
+    #[test]
+    fn serialization_error_keeps_the_serde_message() {
+        let serde_error = serde_json::from_str::<serde_json::Value>("{").expect_err("invalid json");
+        let err = LiterLlmError::serialization(&serde_error);
+        assert!(matches!(err, LiterLlmError::Serialization { .. }));
+        assert_eq!(err.to_string(), format!("serialization error: {serde_error}"));
+        assert_eq!(err.error_code(), 113);
     }
 
     #[cfg(feature = "native-http")]
@@ -2339,12 +2363,107 @@ mod content_part_root_reexport_tests {
         assert!(matches!(part, ContentPart::ImageUrl { .. }));
     }
 
-    /// The realtime variant is still accessible via its full module path.
+    /// The realtime variant has its own name and is exported at the crate root, so it
+    /// never shadows `types::ContentPart`.
     #[test]
-    fn realtime_content_part_accessible_via_module_path() {
-        use crate::realtime::ContentPart as RealtimeContentPart;
+    fn realtime_content_part_is_exported_under_its_own_name() {
+        use crate::RealtimeContentPart;
 
         let part = RealtimeContentPart::text("hello");
         assert!(matches!(part, RealtimeContentPart::Text { .. }));
+        assert!(matches!(
+            crate::realtime::RealtimeContentPart::text("hi"),
+            RealtimeContentPart::Text { .. }
+        ));
+    }
+}
+
+mod removed_surface_tests {
+    /// Features deleted in 3.0 must not come back into the manifest unnoticed.
+    #[test]
+    fn removed_cargo_features_are_absent() {
+        let manifest = include_str!("../Cargo.toml");
+        for feature in ["http3", "lite", "vertex-adc"] {
+            let declaration = format!("{feature} =");
+            assert!(
+                !manifest.lines().any(|line| line.trim_start().starts_with(&declaration)),
+                "`{feature}` was removed in 3.0"
+            );
+        }
+    }
+
+    /// The HTTP/3 knob was a documented no-op; its field and builder must stay gone.
+    #[test]
+    fn transport_config_has_no_http3_switch() {
+        let source = include_str!("http/transport.rs");
+        assert!(!source.contains("enable_http3"));
+        assert!(!source.contains("with_http3"));
+    }
+
+    /// The provider accessor was never part of the documented catalog.
+    #[test]
+    fn provider_module_has_no_complex_provider_names_accessor() {
+        let source = include_str!("provider/mod.rs");
+        assert!(!source.contains("pub fn complex_provider_names"));
+    }
+}
+
+mod client_trait_tests {
+    /// The client traits carry `Send + Sync` on native targets through `MaybeSendSync`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn client_traits_and_boxed_items_are_send() {
+        use crate::client::{BatchClient, BoxFuture, BoxStream, FileClient, LlmClient, ResponseClient};
+
+        fn assert_send_sync<T: ?Sized + Send + Sync>() {}
+        fn assert_send<T: Send>(_: T) {}
+
+        assert_send_sync::<dyn LlmClient>();
+        assert_send_sync::<dyn FileClient>();
+        assert_send_sync::<dyn BatchClient>();
+        assert_send_sync::<dyn ResponseClient>();
+
+        let future: BoxFuture<'static, ()> = Box::pin(async {});
+        assert_send(future);
+        let stream: BoxStream<'static, ()> = Box::pin(futures_util::stream::empty());
+        assert_send(stream);
+    }
+}
+
+mod retired_function_call_tests {
+    use crate::types::{AssistantMessage, FinishReason, Message, StreamDelta};
+
+    /// `function_call` is retired: an assistant reply that still carries it parses,
+    /// and the key is dropped like any other field the type no longer declares.
+    #[test]
+    fn assistant_message_ignores_a_retired_function_call() {
+        let json = r#"{"role":"assistant","content":"hi","function_call":{"name":"f","arguments":"{}"}}"#;
+        let message: Message = serde_json::from_str(json).expect("the retired field is ignored");
+        let Message::Assistant(AssistantMessage { content, .. }) = message else {
+            panic!("expected an assistant message");
+        };
+        assert_eq!(content.and_then(|c| c.into_text()).as_deref(), Some("hi"));
+        let serialized = serde_json::to_value(Message::Assistant(AssistantMessage::default())).expect("serialize");
+        assert!(serialized.get("function_call").is_none());
+    }
+
+    #[test]
+    fn stream_delta_ignores_a_retired_function_call() {
+        let json = r#"{"content":"hi","function_call":{"name":"f","arguments":"{}"}}"#;
+        let delta: StreamDelta = serde_json::from_str(json).expect("the retired field is ignored");
+        assert_eq!(delta.content.as_deref(), Some("hi"));
+        assert!(
+            serde_json::to_value(&delta)
+                .expect("serialize")
+                .get("function_call")
+                .is_none()
+        );
+    }
+
+    /// The retired finish reason falls through to `Other` instead of failing the reply.
+    #[test]
+    fn retired_function_call_finish_reason_falls_through() {
+        let reason: FinishReason = serde_json::from_str("\"function_call\"").expect("unknown values still parse");
+        assert_eq!(reason, FinishReason::Other);
     }
 }

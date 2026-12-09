@@ -46,12 +46,6 @@ pub mod observability;
 pub mod provider;
 /// Unified Realtime API event schema and per-provider translator trait.
 pub mod realtime;
-/// Ingress/egress streaming pipeline with zero-copy passthrough optimisation.
-///
-/// Exposes [`streaming::IngressStream`], [`streaming::StreamPipeline`], and
-/// [`streaming::EgressStream`] for composing streaming request pipelines with
-/// optional per-chunk middleware and end-to-end cancellation.
-pub mod streaming;
 /// Generic multi-tenant primitives: [`tenant::TenantId`], [`tenant::TenantContext`],
 /// [`tenant::KeyResolver`], and [`tenant::InMemoryKeyResolver`].
 pub mod tenant;
@@ -73,8 +67,8 @@ pub mod vectorstore;
 
 pub use client::{
     BatchClient, BedrockConfig, BoxFuture, BoxStream, CallOptions, ClientBuilder, ClientConfig, ClientConfigBuilder,
-    FileClient, FileConfig, LlmBudgetConfig, LlmCacheConfig, LlmClient, LlmClientRaw, LlmConfig,
-    LlmInFlightLimitConfig, LlmProviderConfig, LlmRateLimitConfig, ResponseClient,
+    FileClient, LlmBudgetConfig, LlmCacheConfig, LlmClient, LlmClientRaw, LlmConfig, LlmInFlightLimitConfig,
+    LlmProviderConfig, LlmRateLimitConfig, ResponseClient,
 };
 // ~keep Batch polling helpers are binding-public and used by every language binding.
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
@@ -127,15 +121,16 @@ pub use provider::custom::{
 };
 pub use provider::{
     AuthConfig, AuthType, ProviderAdapter, ProviderCapabilities, ProviderConfig, ProviderRegistry, RegisteredProvider,
-    StreamFormat, all_providers, capabilities, complex_provider_names, validate_tools,
+    StreamFormat, all_providers, capabilities, validate_tools,
 };
 #[cfg(feature = "tokenizer")]
 pub use tokenizer::{count_request_tokens, count_tokens};
 pub use types::*;
 
-// ~keep Do not re-export `realtime::ContentPart`; it would shadow `types::ContentPart`.
-// ~keep Downstream callers rely on `liter_llm::ContentPart::ImageUrl`.
-pub use realtime::{OpenAiRealtimeTranslator, RealtimeEnvelope, RealtimeEvent, RealtimeTranslator, ResponseStatus};
+// ~keep `RealtimeContentPart` is namespaced so it never shadows `types::ContentPart`.
+pub use realtime::{
+    OpenAiRealtimeTranslator, RealtimeContentPart, RealtimeEnvelope, RealtimeEvent, RealtimeTranslator, ResponseStatus,
+};
 /// Tenant primitives re-exported at the crate root.
 ///
 /// Importers can write `liter_llm::TenantId` without spelling out the
@@ -171,6 +166,10 @@ pub fn ensure_crypto_provider() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         // ~keep Ignore `install_default` errors; callers may deliberately install another rustls provider.
+        // ~keep rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange, but this
+        // ~keep crate keeps ring deliberately to avoid the aws-lc-sys build dependency (see the opendal-cache
+        // ~keep comment in Cargo.toml); a non-post-quantum provider is still a valid default.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

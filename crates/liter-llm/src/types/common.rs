@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// A chat message in a conversation.
@@ -14,9 +16,6 @@ pub enum Message {
     Tool(ToolMessage),
     #[serde(rename = "developer")]
     Developer(DeveloperMessage),
-    /// Deprecated legacy function-role message; retained for API compatibility.
-    #[serde(rename = "function")]
-    Function(FunctionMessage),
 }
 
 #[cfg_attr(alef, alef(skip))]
@@ -74,22 +73,37 @@ impl Default for UserContent {
 }
 
 impl UserContent {
-    /// Return the text content as an owned `String`. For `Text` returns the
+    /// Return the text content as a borrowed `Cow<str>`. For `Text` returns the
     /// inner string; for `Parts` concatenates every `ContentPart::Text` in order.
     /// Returns `None` when the content carries no textual data (e.g. an
     /// image-only `Parts` vec).
-    pub fn as_text(&self) -> Option<String> {
+    ///
+    /// Use [`Self::into_text`] when an owned `String` is needed.
+    pub fn as_text(&self) -> Option<Cow<'_, str>> {
         match self {
-            UserContent::Text(s) => Some(s.clone()),
+            UserContent::Text(s) => Some(Cow::Borrowed(s.as_str())),
+            UserContent::Parts(parts) => join_text_parts(parts.iter().filter_map(|p| match p {
+                ContentPart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })),
+        }
+    }
+
+    /// Consume the content and return its text as an owned `String`.
+    pub fn into_text(self) -> Option<String> {
+        match self {
+            UserContent::Text(s) => Some(s),
             UserContent::Parts(parts) => {
-                let texts: Vec<&str> = parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        ContentPart::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if texts.is_empty() { None } else { Some(texts.join("")) }
+                let mut texts = parts.into_iter().filter_map(|p| match p {
+                    ContentPart::Text { text, .. } => Some(text),
+                    _ => None,
+                });
+                let first = texts.next()?;
+                let mut joined = first;
+                for text in texts {
+                    joined.push_str(&text);
+                }
+                Some(joined)
             }
         }
     }
@@ -348,23 +362,53 @@ impl Default for AssistantContent {
 }
 
 impl AssistantContent {
-    /// Return the text content as an owned `String`. For `Text` returns the
+    /// Return the text content as a borrowed `Cow<str>`. For `Text` returns the
     /// inner string; for `Parts` concatenates every `AssistantPart::Text` in order.
     /// Returns `None` when the content carries no textual data (e.g. an
     /// image-only `Parts` vec).
-    pub fn as_text(&self) -> Option<String> {
+    ///
+    /// Use [`Self::into_text`] when an owned `String` is needed.
+    pub fn as_text(&self) -> Option<Cow<'_, str>> {
         match self {
-            AssistantContent::Text(s) => Some(s.clone()),
+            AssistantContent::Text(s) => Some(Cow::Borrowed(s.as_str())),
+            AssistantContent::Parts(parts) => join_text_parts(parts.iter().filter_map(|p| match p {
+                AssistantPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })),
+        }
+    }
+
+    /// Consume the content and return its text as an owned `String`.
+    pub fn into_text(self) -> Option<String> {
+        match self {
+            AssistantContent::Text(s) => Some(s),
             AssistantContent::Parts(parts) => {
-                let texts: Vec<&str> = parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        AssistantPart::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if texts.is_empty() { None } else { Some(texts.join("")) }
+                let mut texts = parts.into_iter().filter_map(|p| match p {
+                    AssistantPart::Text { text } => Some(text),
+                    _ => None,
+                });
+                let first = texts.next()?;
+                let mut joined = first;
+                for text in texts {
+                    joined.push_str(&text);
+                }
+                Some(joined)
             }
+        }
+    }
+}
+
+/// Join text parts, borrowing the single-part case and allocating only for several.
+fn join_text_parts<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<Cow<'a, str>> {
+    let first = parts.next()?;
+    match parts.next() {
+        None => Some(Cow::Borrowed(first)),
+        Some(second) => {
+            let mut joined = String::with_capacity(first.len() + second.len());
+            joined.push_str(first);
+            joined.push_str(second);
+            joined.extend(parts);
+            Some(Cow::Owned(joined))
         }
     }
 }
@@ -447,9 +491,6 @@ pub struct AssistantMessage {
     /// [`crate::Choice`] serialization restores it as `null`. ~keep
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
-    /// Deprecated legacy function_call field; retained for API compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub function_call: Option<FunctionCall>,
     /// Reasoning/thinking tokens returned by the provider, if any (e.g. DeepSeek R1, Qwen
     /// `reasoning_content`, or Anthropic extended thinking).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -495,20 +536,13 @@ impl AssistantMessage {
     /// if the content is structured.
     ///
     /// Returns `None` for `Refusal`-only or `OutputImage`-only responses.
-    pub fn text(&self) -> Option<String> {
-        match self.content.as_ref()? {
-            AssistantContent::Text(s) => Some(s.clone()),
-            AssistantContent::Parts(parts) => {
-                let texts: Vec<&str> = parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        AssistantPart::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if texts.is_empty() { None } else { Some(texts.join("")) }
-            }
-        }
+    pub fn text(&self) -> Option<Cow<'_, str>> {
+        self.content.as_ref()?.as_text()
+    }
+
+    /// Consume the message and return its text as an owned `String`.
+    pub fn into_text(self) -> Option<String> {
+        self.content?.into_text()
     }
 
     /// Return the refusal message, if the model declined to respond.
@@ -534,32 +568,66 @@ impl AssistantMessage {
         self.reasoning_content.as_deref()
     }
 
-    /// Return all [`AssistantPart::OutputImage`] parts in the response.
-    pub fn output_images(&self) -> Vec<ImageUrl> {
-        let Some(AssistantContent::Parts(parts)) = self.content.as_ref() else {
-            return vec![];
+    /// Borrow every [`AssistantPart::OutputImage`] part in the response.
+    ///
+    /// Use [`Self::into_output_images`] to take ownership of them instead (that is
+    /// the form the language bindings expose).
+    #[cfg_attr(alef, alef(skip))]
+    pub fn output_images(&self) -> impl Iterator<Item = &ImageUrl> {
+        const EMPTY: &[AssistantPart] = &[];
+        let parts = match self.content.as_ref() {
+            Some(AssistantContent::Parts(parts)) => parts.as_slice(),
+            _ => EMPTY,
         };
-        parts
-            .iter()
-            .filter_map(|p| match p {
-                AssistantPart::OutputImage { image_url } => Some(image_url.clone()),
-                _ => None,
-            })
-            .collect()
+        parts.iter().filter_map(|p| match p {
+            AssistantPart::OutputImage { image_url } => Some(image_url),
+            _ => None,
+        })
     }
 
-    /// Return all [`AssistantPart::OutputAudio`] parts in the response.
-    pub fn output_audio(&self) -> Vec<AudioContent> {
-        let Some(AssistantContent::Parts(parts)) = self.content.as_ref() else {
-            return vec![];
+    /// Take ownership of every [`AssistantPart::OutputImage`] part in the response.
+    pub fn into_output_images(self) -> Vec<ImageUrl> {
+        match self.content {
+            Some(AssistantContent::Parts(parts)) => parts
+                .into_iter()
+                .filter_map(|p| match p {
+                    AssistantPart::OutputImage { image_url } => Some(image_url),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Borrow every [`AssistantPart::OutputAudio`] part in the response.
+    ///
+    /// Use [`Self::into_output_audio`] to take ownership of them instead (that is
+    /// the form the language bindings expose).
+    #[cfg_attr(alef, alef(skip))]
+    pub fn output_audio(&self) -> impl Iterator<Item = &AudioContent> {
+        const EMPTY: &[AssistantPart] = &[];
+        let parts = match self.content.as_ref() {
+            Some(AssistantContent::Parts(parts)) => parts.as_slice(),
+            _ => EMPTY,
         };
-        parts
-            .iter()
-            .filter_map(|p| match p {
-                AssistantPart::OutputAudio { audio } => Some(audio.clone()),
-                _ => None,
-            })
-            .collect()
+        parts.iter().filter_map(|p| match p {
+            AssistantPart::OutputAudio { audio } => Some(audio),
+            _ => None,
+        })
+    }
+
+    /// Take ownership of every [`AssistantPart::OutputAudio`] part in the response.
+    pub fn into_output_audio(self) -> Vec<AudioContent> {
+        match self.content {
+            Some(AssistantContent::Parts(parts)) => parts
+                .into_iter()
+                .filter_map(|p| match p {
+                    AssistantPart::OutputAudio { audio } => Some(audio),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -595,13 +663,6 @@ pub struct DeveloperMessage {
     /// Optional name for the developer message source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-}
-
-/// Deprecated legacy function-role message body.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct FunctionMessage {
-    pub content: String,
-    pub name: String,
 }
 
 impl Message {
@@ -666,7 +727,6 @@ impl Message {
             name: None,
             tool_calls: None,
             refusal: None,
-            function_call: None,
             reasoning_content: None,
             thinking_blocks: None,
             ..Default::default()
@@ -848,6 +908,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn user_content_text_borrows_and_into_text_takes_ownership() {
+        let content = UserContent::Text("hello".into());
+        assert!(matches!(content.as_text(), Some(Cow::Borrowed("hello"))));
+        assert_eq!(content.into_text().as_deref(), Some("hello"));
+
+        let content = UserContent::Parts(vec![
+            ContentPart::Text {
+                text: "foo".into(),
+                cache_control: None,
+            },
+            ContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: "https://example.com/a.png".into(),
+                    detail: None,
+                },
+                cache_control: None,
+            },
+            ContentPart::Text {
+                text: "bar".into(),
+                cache_control: None,
+            },
+        ]);
+        assert!(matches!(content.as_text(), Some(Cow::Owned(ref joined)) if joined == "foobar"));
+        assert_eq!(content.into_text().as_deref(), Some("foobar"));
+    }
+
+    #[test]
+    fn assistant_content_text_borrows_a_single_part() {
+        let content = AssistantContent::Parts(vec![AssistantPart::Text { text: "solo".into() }]);
+        assert!(matches!(content.as_text(), Some(Cow::Borrowed("solo"))));
+        assert_eq!(content.into_text().as_deref(), Some("solo"));
+    }
+
+    #[test]
     fn content_part_text_constructor() {
         let part = ContentPart::text("hi");
         let json = serde_json::to_string(&part).expect("serialization should not fail");
@@ -1017,7 +1111,8 @@ mod tests {
             content: Some(AssistantContent::Text("hello".into())),
             ..Default::default()
         };
-        assert_eq!(a.text(), Some("hello".into()));
+        assert!(matches!(a.text(), Some(Cow::Borrowed("hello"))));
+        assert_eq!(a.clone().into_text().as_deref(), Some("hello"));
     }
 
     #[test]
@@ -1029,7 +1124,8 @@ mod tests {
             ])),
             ..Default::default()
         };
-        assert_eq!(a.text(), Some("foobar".into()));
+        assert!(matches!(a.text(), Some(Cow::Owned(ref joined)) if joined == "foobar"));
+        assert_eq!(a.into_text().as_deref(), Some("foobar"));
     }
 
     #[test]
@@ -1147,8 +1243,10 @@ mod tests {
             ])),
             ..Default::default()
         };
-        assert_eq!(a.output_images(), vec![url.clone()]);
-        assert_eq!(a.output_audio(), vec![audio.clone()]);
+        assert_eq!(a.output_images().collect::<Vec<_>>(), vec![&url]);
+        assert_eq!(a.output_audio().collect::<Vec<_>>(), vec![&audio]);
+        assert_eq!(a.clone().into_output_images(), vec![url.clone()]);
+        assert_eq!(a.into_output_audio(), vec![audio.clone()]);
     }
 
     #[test]
@@ -1389,6 +1487,38 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<CacheTtl>(r#""five_minutes""#).expect("the Elixir TTL spelling should load"),
             CacheTtl::FiveMinutes
+        );
+    }
+
+    #[test]
+    fn prompt_tokens_details_accepts_openai_cache_write_tokens() {
+        // OpenAI (GPT-5.6+) and OpenRouter report prompt-cache writes as
+        // `cache_write_tokens`; they must land in `cache_creation_tokens`
+        // so cost calculation can bill them.
+        let details: PromptTokensDetails = serde_json::from_str(r#"{"cached_tokens":100,"cache_write_tokens":400}"#)
+            .expect("the OpenAI cache-write key should load");
+        assert_eq!(details.cached_tokens, 100);
+        assert_eq!(details.cache_creation_tokens, 400);
+    }
+
+    #[test]
+    fn usage_accepts_null_token_counts() {
+        // Some OpenAI-compatible providers send explicit `null` for counters
+        // they do not track; these must load as 0 instead of failing the
+        // whole response.
+        let usage: Usage = serde_json::from_str(
+            r#"{"prompt_tokens":null,"completion_tokens":5,"total_tokens":null,
+                "prompt_tokens_details":{"cached_tokens":null,"audio_tokens":null,"cache_creation_tokens":null},
+                "completion_tokens_details":{"reasoning_tokens":null}}"#,
+        )
+        .expect("null token counts should load as 0");
+        assert_eq!(usage.prompt_tokens, 0);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.total_tokens, 0);
+        assert_eq!(usage.prompt_tokens_details, Some(PromptTokensDetails::default()));
+        assert_eq!(
+            usage.completion_tokens_details,
+            Some(CompletionTokensDetails::default())
         );
     }
 }
@@ -1765,17 +1895,28 @@ impl JsonSchemaFormat {
     }
 }
 
+/// Deserialize a token counter, treating an explicit JSON `null` as 0.
+///
+/// `#[serde(default)]` only covers an absent key; some providers send `null`
+/// for counters they do not track.
+fn u64_or_null<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Token-usage accounting returned by the provider on each completion / embedding call.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     /// Prompt tokens used. Defaults to 0 when absent (some providers omit this).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u64_or_null")]
     pub prompt_tokens: u64,
     /// Completion tokens used. Defaults to 0 when absent (e.g. embedding responses).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u64_or_null")]
     pub completion_tokens: u64,
     /// Total tokens used. Defaults to 0 when absent (some providers omit this).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u64_or_null")]
     pub total_tokens: u64,
     /// Breakdown of tokens used in the prompt, including cached tokens served
     /// at the provider's discounted cache-read rate. Absent when the provider
@@ -1797,13 +1938,14 @@ pub struct Usage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptTokensDetails {
     /// Cached tokens present in the prompt. Defaults to 0 when absent.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u64_or_null")]
     pub cached_tokens: u64,
     /// Tokens written to the provider prompt cache. Defaults to 0 when absent.
-    #[serde(default)]
+    /// Also accepts `cache_write_tokens`, the key used by OpenAI and OpenRouter.
+    #[serde(default, alias = "cache_write_tokens", deserialize_with = "u64_or_null")]
     pub cache_creation_tokens: u64,
     /// Audio input tokens present in the prompt. Defaults to 0 when absent.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u64_or_null")]
     pub audio_tokens: u64,
 }
 
@@ -1814,7 +1956,7 @@ pub struct PromptTokensDetails {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletionTokensDetails {
     /// Reasoning or thinking tokens present in the completion. Defaults to 0 when absent.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u64_or_null")]
     pub reasoning_tokens: u64,
 }
 
