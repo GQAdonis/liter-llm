@@ -89,6 +89,9 @@ pub use http::transport::{
 // ~keep DefaultClient requires an HTTP stack: reqwest on native or browser fetch on WASM.
 #[cfg(any(feature = "native-http", feature = "wasm-http"))]
 pub use client::DefaultClient;
+/// The transport a `DefaultClient` builds for itself, for callers that wrap it.
+#[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
+pub use client::default_http_transport;
 // ~keep Binding-friendly constructors require an HTTP stack.
 #[cfg(feature = "native-http")]
 pub use bindings::create_client_with_options;

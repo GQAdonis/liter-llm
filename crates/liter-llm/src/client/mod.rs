@@ -1444,6 +1444,88 @@ fn network_rule_from(config: &ClientConfig) -> Result<Option<Arc<provider::Netwo
     Ok(Some(Arc::new(rule)))
 }
 
+/// Apply the outbound policy, network rule, connect timeout and transport settings a client
+/// built by this crate uses. [`DefaultClient::new`] and [`default_http_transport`] share it, so a
+/// publicly constructed transport matches the one a client builds for itself.
+#[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
+fn configure_default_builder(
+    builder: reqwest::ClientBuilder,
+    config: &ClientConfig,
+    network_rule: Option<Arc<provider::NetworkRule>>,
+    lookup: DnsLookup,
+) -> reqwest::ClientBuilder {
+    let builder = crate::provider::configure_rule_client_builder(
+        builder,
+        config.transport.dns_cache_ttl,
+        network_rule,
+        lookup,
+        config.outbound_policy.clone(),
+    );
+    let builder = builder.connect_timeout(config.connect_timeout);
+    config.transport.apply_to_builder(builder)
+}
+
+/// Build the HTTP transport a [`DefaultClient`] would build for itself from `config`.
+///
+/// The transport carries `config`'s default headers, connect timeout, outbound policy and
+/// [`TransportConfig`](crate::TransportConfig) settings, with redirects disabled, exactly as the
+/// client's built-in transport does. Wrap it (for example to count or refuse requests) and pass
+/// the wrapper back through [`ClientConfigBuilder::http_transport`] and
+/// [`ClientConfigBuilder::http_stream_transport`].
+///
+/// The per-attempt timeout is not part of the transport: the client applies it above the
+/// transport, so a wrapped transport keeps the client's timeout behaviour.
+///
+/// # Blocked networks
+///
+/// [`ClientConfig::blocked_networks`] is enforced by the DNS resolver of a client this crate
+/// builds itself. A transport returned here could not apply that rule, so a non-empty
+/// `blocked_networks` is refused here, as it is when any transport is supplied to a client.
+///
+/// # Errors
+///
+/// Returns `LiterLlmError::BadRequest` if `connect_timeout` is zero or `blocked_networks`
+/// is not empty,
+/// `LiterLlmError::InvalidHeader` if a configured header is invalid, and
+/// `LiterLlmError::Http` if the HTTP client cannot be constructed.
+#[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
+#[cfg_attr(alef, alef(skip))]
+pub fn default_http_transport(config: &ClientConfig) -> Result<Arc<dyn http::transport::HttpTransport>> {
+    config::validate_connect_timeout(config.connect_timeout)?;
+    // ~keep Refuse rather than return a transport that silently ignores the rule.
+    if config
+        .blocked_networks
+        .as_deref()
+        .is_some_and(|entries| !entries.is_empty())
+    {
+        return Err(LiterLlmError::BadRequest {
+            message: "blocked_networks cannot be enforced by a standalone transport: \
+                      build the client without a supplied transport so it checks DNS answers"
+                .into(),
+            status: 400,
+            upstream: None,
+        });
+    }
+    let mut header_map = reqwest::header::HeaderMap::new();
+    for (k, v) in config.headers() {
+        let name = reqwest::header::HeaderName::from_bytes(k.as_bytes()).map_err(|_| LiterLlmError::InvalidHeader {
+            name: k.clone(),
+            reason: "invalid header name".into(),
+        })?;
+        let val = reqwest::header::HeaderValue::from_str(v).map_err(|_| LiterLlmError::InvalidHeader {
+            name: k.clone(),
+            reason: "invalid header value".into(),
+        })?;
+        header_map.insert(name, val);
+    }
+    crate::ensure_crypto_provider();
+    let builder = reqwest::Client::builder().default_headers(header_map);
+    let client = configure_default_builder(builder, config, None, DnsLookup::default())
+        .build()
+        .map_err(LiterLlmError::from)?;
+    Ok(Arc::new(http::transport::ReqwestTransport::new(client)))
+}
+
 /// Handle to the managed middleware stack; uninhabited when the stack is not compiled in.
 #[cfg(all(feature = "native-http", feature = "tower"))]
 type ManagedHandle = Arc<managed::ManagedClient>;
@@ -1658,17 +1740,11 @@ impl DefaultClient {
         let build_http = |_stream: bool| -> Result<reqwest::Client> {
             let builder = reqwest::Client::builder().default_headers(header_map.clone());
             #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
-            let builder = crate::provider::configure_rule_client_builder(
-                builder,
-                config.transport.dns_cache_ttl,
-                network_rule.clone(),
-                lookup.clone(),
-                config.outbound_policy.clone(),
-            );
-            #[cfg(not(target_arch = "wasm32"))]
-            let builder = builder.connect_timeout(config.connect_timeout);
-            #[cfg(not(target_arch = "wasm32"))]
-            let builder = config.transport.apply_to_builder(builder);
+            let builder = configure_default_builder(builder, &config, network_rule.clone(), lookup.clone());
+            #[cfg(all(not(feature = "native-http"), not(target_arch = "wasm32")))]
+            let builder = config
+                .transport
+                .apply_to_builder(builder.connect_timeout(config.connect_timeout));
             builder.build().map_err(LiterLlmError::from)
         };
         // ~keep A supplied transport replaces the built client. A supplied unary transport carries

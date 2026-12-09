@@ -357,6 +357,29 @@ fn blocked_networks_with_a_supplied_transport_is_refused() {
     }
 }
 
+#[test]
+fn default_http_transport_refuses_blocked_networks() {
+    let blocked = ClientConfigBuilder::new("test-key")
+        .base_url("http://transport.invalid/v1")
+        .load_env(false)
+        .blocked_networks(vec!["10.0.0.0/8".to_owned()])
+        .build();
+    let error = match crate::default_http_transport(&blocked) {
+        Ok(_) => panic!("a standalone transport cannot enforce blocked_networks"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, LiterLlmError::BadRequest { .. }),
+        "the unenforceable rule must be refused, not dropped: {error:?}"
+    );
+
+    let open = ClientConfigBuilder::new("test-key")
+        .base_url("http://transport.invalid/v1")
+        .load_env(false)
+        .build();
+    assert!(crate::default_http_transport(&open).is_ok(), "no rule, no refusal");
+}
+
 /// A transport that fails every attempt with one fixed error and counts the attempts.
 struct FailingTransport {
     error: TransportError,

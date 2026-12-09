@@ -324,6 +324,30 @@ impl ServerHandler for LiterLlmMcp {
             )
     }
 
+    /// Every tool call passes here first. No MCP tool can enforce an attempt policy, so
+    /// a call that names one is refused before the tool runs and before any upstream
+    /// request; the router then dispatches the rest unchanged.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        // ~keep Over HTTP a policy can also arrive as request headers, which no tool reads.
+        let headers_request_policy = context
+            .extensions
+            .get::<http::request::Parts>()
+            .is_some_and(|parts| crate::attempt_policy::headers_request_policy(&parts.headers));
+        if headers_request_policy || crate::attempt_policy::arguments_request_policy(request.arguments.as_ref()) {
+            let entry_point = format!("the MCP {} tool", request.name);
+            return Err(rmcp::ErrorData::invalid_params(
+                crate::attempt_policy::unsupported_here(&entry_point).to_string(),
+                None,
+            ));
+        }
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
+    }
+
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
